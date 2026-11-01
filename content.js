@@ -30,15 +30,11 @@
       return String(rawUrl || "").split("#")[0];
     }
 
+    // Tutto ciò che segue il cancelletto viene ignorato: anchor normali
+    // (#sezione), route SPA (#/percorso, #!/percorso) e marker goto_hl.
+    // Così la stessa pagina viene vista allo stesso modo con o senza hash.
+    url.hash = "";
     url.searchParams.delete("goto_hl");
-
-    let hash = url.hash;
-    if (hash) {
-      hash = hash.replace(/([&?])goto_hl=[^&]*/g, "").replace(/[&?]$/, "");
-    }
-
-    const isHashRoute = /^#!?(\/|$)/.test(hash) && hash.length > 1;
-    url.hash = isHashRoute ? hash : "";
 
     return url.href;
   }

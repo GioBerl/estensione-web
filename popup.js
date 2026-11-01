@@ -20,15 +20,9 @@ document.addEventListener("DOMContentLoaded", () => {
       return String(rawUrl || "").split("#")[0];
     }
 
+    // Ignora sempre il frammento: la pagina è la stessa con o senza #...
+    url.hash = "";
     url.searchParams.delete("goto_hl");
-
-    let hash = url.hash;
-    if (hash) {
-      hash = hash.replace(/([&?])goto_hl=[^&]*/g, "").replace(/[&?]$/, "");
-    }
-
-    const isHashRoute = /^#!?(\/|$)/.test(hash) && hash.length > 1;
-    url.hash = isHashRoute ? hash : "";
 
     return url.href;
   }
@@ -105,14 +99,22 @@ document.addEventListener("DOMContentLoaded", () => {
     const query = searchInput.value.toLowerCase().trim();
     searchResultsElem.innerHTML = "";
 
-    if (!query) return;
+    if (allHighlights.length === 0) {
+      searchResultsElem.innerHTML =
+        '<div class="no-results">Nessuna evidenziazione salvata.</div>';
+      return;
+    }
 
-    const matches = allHighlights.filter((item) => {
-      const textMatch = item.text && item.text.toLowerCase().includes(query);
-      const commentMatch =
-        item.comment && item.comment.toLowerCase().includes(query);
-      return textMatch || commentMatch;
-    });
+    // Con il campo di ricerca vuoto mostriamo tutte le note salvate.
+    const matches = query
+      ? allHighlights.filter((item) => {
+          const textMatch =
+            item.text && item.text.toLowerCase().includes(query);
+          const commentMatch =
+            item.comment && item.comment.toLowerCase().includes(query);
+          return textMatch || commentMatch;
+        })
+      : allHighlights;
 
     if (matches.length === 0) {
       searchResultsElem.innerHTML =
