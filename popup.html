@@ -1,0 +1,252 @@
+<!doctype html>
+<html lang="it">
+    <head>
+        <meta charset="utf-8" />
+        <style>
+            body {
+                width: 360px;
+                max-height: 520px;
+                font-family: "Segoe UI", Tahoma, Geneva, Verdana, sans-serif;
+                margin: 0;
+                padding: 14px;
+                background-color: #1a1a1a;
+                color: #ffffff;
+                box-sizing: border-box;
+                overflow-y: auto;
+            }
+            h3 {
+                margin-top: 0;
+                font-size: 15px;
+                display: flex;
+                align-items: center;
+                gap: 6px;
+                border-bottom: 1px solid #333;
+                padding-bottom: 8px;
+            }
+            .stats-card {
+                background: #282828;
+                border-radius: 8px;
+                padding: 10px 12px;
+                margin-bottom: 12px;
+                font-size: 12px;
+                color: #aaa;
+            }
+            .stats-card strong {
+                color: #3ea6ff;
+            }
+
+            /* Barra di ricerca */
+            .search-box {
+                margin-bottom: 12px;
+            }
+            .search-input {
+                width: 100%;
+                padding: 9px 12px;
+                box-sizing: border-box;
+                background-color: #282828;
+                border: 1px solid #3d3d3d;
+                border-radius: 8px;
+                color: #ffffff;
+                font-size: 13px;
+                outline: none;
+                transition:
+                    border-color 0.2s,
+                    box-shadow 0.2s;
+            }
+            .search-input:focus {
+                border-color: #3ea6ff;
+                box-shadow: 0 0 0 2px rgba(62, 166, 255, 0.2);
+            }
+
+            /* Contenitore dei risultati */
+            #search-results {
+                display: flex;
+                flex-direction: column;
+                gap: 8px;
+                margin-bottom: 12px;
+            }
+
+            /* Layout a Griglia: Colonna 1 = Contenuto (1fr), Colonna 2 = Cestino (auto) */
+            .result-card {
+                background: #252528;
+                border: 1px solid #383838;
+                border-left: 4px solid #3ea6ff;
+                border-radius: 8px;
+                padding: 10px 12px;
+                cursor: pointer;
+                transition:
+                    transform 0.15s ease,
+                    background 0.15s ease;
+                display: grid;
+                grid-template-columns: 1fr auto;
+                align-items: center;
+                gap: 10px;
+            }
+            .result-card:hover {
+                background: #2e2e32;
+                transform: translateY(-1px);
+            }
+
+            /* Colonna sinistra principale */
+            .result-main {
+                min-width: 0; /* Fondamentale per far funzionare il troncamento del testo */
+                display: flex;
+                flex-direction: column;
+                gap: 6px;
+                width: 100%;
+            }
+
+            /* Troncamento del testo evidenziato (max 2 righe) */
+            .result-text {
+                font-size: 13px;
+                color: #ffffff;
+                font-weight: 500;
+                width: 100%;
+                box-sizing: border-box;
+                display: -webkit-box;
+                -webkit-line-clamp: 2;
+                -webkit-box-orient: vertical;
+                overflow: hidden;
+                text-overflow: ellipsis;
+                word-break: break-word;
+            }
+
+            /* Troncamento della nota (max 2 righe) */
+            .result-comment {
+                font-size: 12px;
+                color: #ffcc80;
+                background: rgba(255, 204, 128, 0.1);
+                padding: 6px 8px;
+                border-radius: 4px;
+                width: 100%;
+                box-sizing: border-box;
+                display: -webkit-box;
+                -webkit-line-clamp: 2;
+                -webkit-box-orient: vertical;
+                overflow: hidden;
+                text-overflow: ellipsis;
+                word-break: break-word;
+            }
+
+            .result-url {
+                font-size: 10px;
+                color: #3ea6ff;
+                white-space: nowrap;
+                overflow: hidden;
+                text-overflow: ellipsis;
+                width: 100%;
+                box-sizing: border-box;
+            }
+
+            /* Pulsante Cestino a destra */
+            .result-delete-btn {
+                background: transparent;
+                border: none;
+                color: #888;
+                font-size: 15px;
+                cursor: pointer;
+                padding: 6px;
+                border-radius: 4px;
+                line-height: 1;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                transition:
+                    color 0.15s,
+                    background 0.15s;
+            }
+            .result-delete-btn:hover {
+                color: #ff5252;
+                background: rgba(255, 82, 82, 0.15);
+            }
+
+            /* Gruppo pulsanti Esporta / Importa */
+            .btn-group {
+                display: flex;
+                flex-direction: column;
+                gap: 8px;
+            }
+            button,
+            label.btn-label {
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                gap: 6px;
+                width: 100%;
+                padding: 9px;
+                border-radius: 6px;
+                border: none;
+                font-size: 13px;
+                font-weight: 600;
+                cursor: pointer;
+                box-sizing: border-box;
+                transition: background 0.2s;
+            }
+            .btn-export {
+                background-color: #2e7d32;
+                color: white;
+            }
+            .btn-export:hover {
+                background-color: #1b5e20;
+            }
+            .btn-import {
+                background-color: #1565c0;
+                color: white;
+                text-align: center;
+            }
+            .btn-import:hover {
+                background-color: #0d47a1;
+            }
+            input[type="file"] {
+                display: none;
+            }
+            .status-msg {
+                margin-top: 10px;
+                font-size: 12px;
+                text-align: center;
+                color: #a5d6a7;
+            }
+            .no-results {
+                font-size: 12px;
+                color: #888;
+                text-align: center;
+                padding: 8px;
+                font-style: italic;
+            }
+        </style>
+    </head>
+    <body>
+        <h3>🖍️ Evidenziatore Web</h3>
+
+        <div class="stats-card">
+            Pagine evidenziate: <strong id="pages-count">0</strong><br />
+            Totale evidenziazioni: <strong id="total-count">0</strong>
+        </div>
+
+        <div class="search-box">
+            <input
+                type="text"
+                id="search-input"
+                class="search-input"
+                placeholder="🔍 Cerca tra testo e note..."
+            />
+        </div>
+
+        <div id="search-results"></div>
+
+        <div class="btn-group">
+            <button id="btn-export" class="btn-export">
+                💾 Esporta File (.json)
+            </button>
+
+            <label class="btn-label btn-import">
+                📂 Carica File (.json)
+                <input type="file" id="input-import" accept=".json" />
+            </label>
+        </div>
+
+        <div id="status" class="status-msg"></div>
+
+        <script src="popup.js"></script>
+    </body>
+</html>

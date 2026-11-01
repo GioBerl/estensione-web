@@ -1,0 +1,759 @@
+(function () {
+  "use strict";
+
+  const COLORS = [
+    { name: "Giallo", hex: "#ffeb3b" },
+    { name: "Verde", hex: "#a5d6a7" },
+    { name: "Azzurro", hex: "#90caf9" },
+    { name: "Rosa", hex: "#f48fb1" },
+    { name: "Arancione", hex: "#ffcc80" },
+  ];
+
+  let menuElement = null;
+  let actionMenuElement = null;
+  let tooltipElement = null;
+  let tooltipHideTimeout = null;
+  let capturedRange = null;
+  let capturedText = "";
+
+  // Normalizza un URL per il confronto tra pagine.
+  // - ignora gli hash "anchor" (#sezione), così l'evidenziazione si ritrova
+  //   anche aprendo la pagina senza (o con un altro) anchor;
+  // - conserva invece gli hash usati come route dalle SPA
+  //   (#/percorso, #!/percorso, #!);
+  // - rimuove sempre il marker di deep-link goto_hl.
+  function normalizeUrl(rawUrl) {
+    let url;
+    try {
+      url = new URL(rawUrl);
+    } catch {
+      return String(rawUrl || "").split("#")[0];
+    }
+
+    url.searchParams.delete("goto_hl");
+
+    let hash = url.hash;
+    if (hash) {
+      hash = hash.replace(/([&?])goto_hl=[^&]*/g, "").replace(/[&?]$/, "");
+    }
+
+    const isHashRoute = /^#!?(\/|$)/.test(hash) && hash.length > 1;
+    url.hash = isHashRoute ? hash : "";
+
+    return url.href;
+  }
+
+  function getOrCreateTooltip() {
+    if (!tooltipElement) {
+      tooltipElement = document.createElement("div");
+      tooltipElement.id = "custom-highlight-tooltip";
+
+      tooltipElement.addEventListener("mouseenter", () => {
+        if (tooltipHideTimeout) {
+          clearTimeout(tooltipHideTimeout);
+          tooltipHideTimeout = null;
+        }
+      });
+
+      tooltipElement.addEventListener("mouseleave", () => {
+        startTooltipHideTimer();
+      });
+
+      document.body.appendChild(tooltipElement);
+    }
+    return tooltipElement;
+  }
+
+  // 1. Selezione testo per nuove evidenziazioni
+  document.addEventListener("mouseup", (e) => {
+    if (
+      (menuElement && menuElement.contains(e.target)) ||
+      (actionMenuElement && actionMenuElement.contains(e.target)) ||
+      (tooltipElement && tooltipElement.contains(e.target)) ||
+      e.target.closest(".custom-floating-note") ||
+      document.getElementById("custom-note-modal")
+    ) {
+      return;
+    }
+
+    const selection = window.getSelection();
+    const selectedText = selection ? selection.toString().trim() : "";
+
+    if (selectedText.length > 0 && selection.rangeCount > 0) {
+      removeActionMenu();
+      hideTooltip(true);
+      capturedRange = selection.getRangeAt(0).cloneRange();
+      capturedText = selectedText;
+      showColorMenu(capturedRange);
+    } else {
+      removeMenu();
+    }
+  });
+
+  // 2. Click su un'evidenziazione
+  document.addEventListener("click", (e) => {
+    const mark = e.target.closest("mark.custom-web-highlight");
+
+    if (mark) {
+      e.stopPropagation();
+      removeMenu();
+      hideTooltip(true);
+      showActionMenuForMark(mark);
+    } else if (actionMenuElement && !actionMenuElement.contains(e.target)) {
+      removeActionMenu();
+    }
+  });
+
+  // 3. Passage mouseover su un'evidenziazione
+  document.addEventListener("mouseover", (e) => {
+    const mark = e.target.closest("mark.custom-web-highlight");
+    if (mark && mark.dataset.comment) {
+      if (tooltipHideTimeout) {
+        clearTimeout(tooltipHideTimeout);
+        tooltipHideTimeout = null;
+      }
+      showTooltip(mark, mark.dataset.comment);
+    }
+  });
+
+  document.addEventListener("mouseout", (e) => {
+    const mark = e.target.closest("mark.custom-web-highlight");
+    if (mark) {
+      startTooltipHideTimer();
+    }
+  });
+
+  function startTooltipHideTimer() {
+    if (tooltipHideTimeout) clearTimeout(tooltipHideTimeout);
+    tooltipHideTimeout = setTimeout(() => {
+      hideTooltip();
+    }, 400);
+  }
+
+  function showTooltip(mark, text) {
+    const tooltip = getOrCreateTooltip();
+
+    tooltip.innerHTML = `
+      <div class="tooltip-header-mini">
+        <span>💬 Nota salvata</span>
+        <button class="tooltip-pin-btn" title="Rendi fluttuante sullo schermo">📌</button>
+      </div>
+      <div>${escapeHtml(text)}</div>
+    `;
+
+    tooltip.style.display = "block";
+
+    const pinBtn = tooltip.querySelector(".tooltip-pin-btn");
+    if (pinBtn) {
+      pinBtn.onclick = (e) => {
+        e.stopPropagation();
+        hideTooltip(true);
+        spawnFloatingNote(mark, mark.dataset.highlightId, text);
+      };
+    }
+
+    const rect = mark.getBoundingClientRect();
+    const top = rect.bottom + window.scrollY + 8;
+    const left = rect.left + window.scrollX;
+
+    tooltip.style.top = `${top}px`;
+    tooltip.style.left = `${Math.max(10, left)}px`;
+  }
+
+  function hideTooltip(force = false) {
+    if (tooltipElement) {
+      if (tooltipHideTimeout) clearTimeout(tooltipHideTimeout);
+      tooltipElement.style.display = "none";
+    }
+  }
+
+  function showColorMenu(range) {
+    removeMenu();
+
+    const rect = range.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) return;
+
+    menuElement = document.createElement("div");
+    menuElement.id = "custom-highlighter-menu";
+
+    menuElement.addEventListener("mousedown", (e) => e.preventDefault());
+
+    COLORS.forEach((color) => {
+      const dot = document.createElement("div");
+      dot.className = "highlighter-color-dot";
+      dot.style.backgroundColor = color.hex;
+      dot.title = color.name;
+
+      dot.addEventListener("click", (e) => {
+        e.stopPropagation();
+        applyHighlight(capturedRange, color.hex, capturedText);
+        removeMenu();
+      });
+
+      menuElement.appendChild(dot);
+    });
+
+    const closeBtn = document.createElement("span");
+    closeBtn.className = "highlighter-close-btn";
+    closeBtn.innerText = "✕";
+    closeBtn.onclick = removeMenu;
+    menuElement.appendChild(closeBtn);
+
+    document.body.appendChild(menuElement);
+
+    const top = rect.top + window.scrollY - 42;
+    const left =
+      rect.left + window.scrollX + rect.width / 2 - menuElement.offsetWidth / 2;
+
+    menuElement.style.top = `${Math.max(10, top)}px`;
+    menuElement.style.left = `${Math.max(10, left)}px`;
+  }
+
+  function showActionMenuForMark(mark) {
+    removeActionMenu();
+
+    const rect = mark.getBoundingClientRect();
+    const highlightId = mark.dataset.highlightId;
+    const textToCopy = mark.innerText || mark.textContent;
+    const currentComment = mark.dataset.comment || "";
+
+    actionMenuElement = document.createElement("div");
+    actionMenuElement.id = "custom-highlight-action-menu";
+
+    actionMenuElement.addEventListener("mousedown", (e) => e.preventDefault());
+
+    const copyBtn = document.createElement("button");
+    copyBtn.className = "highlighter-action-btn";
+    copyBtn.innerHTML = "📋 Copia";
+    copyBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      navigator.clipboard.writeText(textToCopy).then(() => {
+        copyBtn.innerHTML = "✅ Copiato!";
+        setTimeout(() => removeActionMenu(), 1000);
+      });
+    });
+
+    const noteBtn = document.createElement("button");
+    noteBtn.className = "highlighter-action-btn";
+    noteBtn.innerHTML = currentComment ? "✏️ Modifica Nota" : "💬 Nota";
+    noteBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      removeActionMenu();
+      openNoteModal(mark, highlightId, currentComment);
+    });
+
+    const deleteBtn = document.createElement("button");
+    deleteBtn.className = "highlighter-action-btn delete-btn";
+    deleteBtn.innerHTML = "🗑️ Elimina";
+    deleteBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      deleteHighlight(mark, highlightId);
+      removeActionMenu();
+      closeFloatingNoteById(highlightId);
+      hideTooltip(true);
+    });
+
+    actionMenuElement.appendChild(copyBtn);
+    actionMenuElement.appendChild(noteBtn);
+    actionMenuElement.appendChild(deleteBtn);
+
+    document.body.appendChild(actionMenuElement);
+
+    const top = rect.top + window.scrollY - 40;
+    const left =
+      rect.left +
+      window.scrollX +
+      rect.width / 2 -
+      actionMenuElement.offsetWidth / 2;
+
+    actionMenuElement.style.top = `${Math.max(10, top)}px`;
+    actionMenuElement.style.left = `${Math.max(10, left)}px`;
+  }
+
+  function spawnFloatingNote(mark, highlightId, text) {
+    let noteEl = document.querySelector(
+      `.custom-floating-note[data-note-id="${highlightId}"]`,
+    );
+
+    if (noteEl) {
+      noteEl.style.zIndex = parseInt(noteEl.style.zIndex || 1000001) + 1;
+      return;
+    }
+
+    noteEl = document.createElement("div");
+    noteEl.className = "custom-floating-note";
+    noteEl.dataset.noteId = highlightId;
+
+    noteEl.innerHTML = `
+      <div class="floating-note-header">
+        <span class="floating-note-title">💬 Nota Fluttuante</span>
+        <button class="floating-close-btn" title="Chiudi nota">✕</button>
+      </div>
+      <div class="floating-note-body">${escapeHtml(text)}</div>
+      <div class="resizer top"></div>
+      <div class="resizer right"></div>
+      <div class="resizer bottom"></div>
+      <div class="resizer left"></div>
+      <div class="resizer top-left"></div>
+      <div class="resizer top-right"></div>
+      <div class="resizer bottom-left"></div>
+      <div class="resizer bottom-right"></div>
+    `;
+
+    document.body.appendChild(noteEl);
+
+    const rect = mark.getBoundingClientRect();
+    const top = rect.bottom + window.scrollY + 10;
+    const left = rect.left + window.scrollX;
+
+    noteEl.style.top = `${Math.max(10, top)}px`;
+    noteEl.style.left = `${Math.max(10, left)}px`;
+
+    const header = noteEl.querySelector(".floating-note-header");
+    makeElementDraggable(noteEl, header);
+    makeElementResizable(noteEl);
+
+    const closeBtn = noteEl.querySelector(".floating-close-btn");
+    closeBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      noteEl.remove();
+    });
+  }
+
+  function closeFloatingNoteById(highlightId) {
+    const noteEl = document.querySelector(
+      `.custom-floating-note[data-note-id="${highlightId}"]`,
+    );
+    if (noteEl) noteEl.remove();
+  }
+
+  function makeElementDraggable(elmnt, handle) {
+    let pos1 = 0,
+      pos2 = 0,
+      pos3 = 0,
+      pos4 = 0;
+
+    handle.onmousedown = dragMouseDown;
+
+    function dragMouseDown(e) {
+      if (e.target.classList.contains("floating-close-btn")) return;
+      e = e || window.event;
+      e.preventDefault();
+
+      pos3 = e.clientX;
+      pos4 = e.clientY;
+
+      document.onmouseup = closeDragElement;
+      document.onmousemove = elementDrag;
+    }
+
+    function elementDrag(e) {
+      e = e || window.event;
+      e.preventDefault();
+
+      pos1 = pos3 - e.clientX;
+      pos2 = pos4 - e.clientY;
+      pos3 = e.clientX;
+      pos4 = e.clientY;
+
+      elmnt.style.top = elmnt.offsetTop - pos2 + "px";
+      elmnt.style.left = elmnt.offsetLeft - pos1 + "px";
+    }
+
+    function closeDragElement() {
+      document.onmouseup = null;
+      document.onmousemove = null;
+    }
+  }
+
+  function makeElementResizable(elmnt) {
+    const resizers = elmnt.querySelectorAll(".resizer");
+    const minWidth = 200;
+    const minHeight = 110;
+    let originalWidth = 0;
+    let originalHeight = 0;
+    let originalX = 0;
+    let originalY = 0;
+    let originalMouseX = 0;
+    let originalMouseY = 0;
+
+    resizers.forEach((currentResizer) => {
+      currentResizer.addEventListener("mousedown", function (e) {
+        e.preventDefault();
+        e.stopPropagation();
+
+        originalWidth = parseFloat(
+          getComputedStyle(elmnt, null)
+            .getPropertyValue("width")
+            .replace("px", ""),
+        );
+        originalHeight = parseFloat(
+          getComputedStyle(elmnt, null)
+            .getPropertyValue("height")
+            .replace("px", ""),
+        );
+        originalX = elmnt.offsetLeft;
+        originalY = elmnt.offsetTop;
+        originalMouseX = e.clientX;
+        originalMouseY = e.clientY;
+
+        window.addEventListener("mousemove", resize);
+        window.addEventListener("mouseup", stopResize);
+      });
+
+      function resize(e) {
+        if (currentResizer.classList.contains("bottom-right")) {
+          const width = originalWidth + (e.clientX - originalMouseX);
+          const height = originalHeight + (e.clientY - originalMouseY);
+          if (width > minWidth) elmnt.style.width = width + "px";
+          if (height > minHeight) elmnt.style.height = height + "px";
+        } else if (currentResizer.classList.contains("bottom-left")) {
+          const height = originalHeight + (e.clientY - originalMouseY);
+          const width = originalWidth - (e.clientX - originalMouseX);
+          if (height > minHeight) elmnt.style.height = height + "px";
+          if (width > minWidth) {
+            elmnt.style.width = width + "px";
+            elmnt.style.left = originalX + (e.clientX - originalMouseX) + "px";
+          }
+        } else if (currentResizer.classList.contains("top-right")) {
+          const width = originalWidth + (e.clientX - originalMouseX);
+          const height = originalHeight - (e.clientY - originalMouseY);
+          if (width > minWidth) elmnt.style.width = width + "px";
+          if (height > minHeight) {
+            elmnt.style.height = height + "px";
+            elmnt.style.top = originalY + (e.clientY - originalMouseY) + "px";
+          }
+        } else if (currentResizer.classList.contains("top-left")) {
+          const width = originalWidth - (e.clientX - originalMouseX);
+          const height = originalHeight - (e.clientY - originalMouseY);
+          if (width > minWidth) {
+            elmnt.style.width = width + "px";
+            elmnt.style.left = originalX + (e.clientX - originalMouseX) + "px";
+          }
+          if (height > minHeight) {
+            elmnt.style.height = height + "px";
+            elmnt.style.top = originalY + (e.clientY - originalMouseY) + "px";
+          }
+        } else if (currentResizer.classList.contains("top")) {
+          const height = originalHeight - (e.clientY - originalMouseY);
+          if (height > minHeight) {
+            elmnt.style.height = height + "px";
+            elmnt.style.top = originalY + (e.clientY - originalMouseY) + "px";
+          }
+        } else if (currentResizer.classList.contains("bottom")) {
+          const height = originalHeight + (e.clientY - originalMouseY);
+          if (height > minHeight) elmnt.style.height = height + "px";
+        } else if (currentResizer.classList.contains("right")) {
+          const width = originalWidth + (e.clientX - originalMouseX);
+          if (width > minWidth) elmnt.style.width = width + "px";
+        } else if (currentResizer.classList.contains("left")) {
+          const width = originalWidth - (e.clientX - originalMouseX);
+          if (width > minWidth) {
+            elmnt.style.width = width + "px";
+            elmnt.style.left = originalX + (e.clientX - originalMouseX) + "px";
+          }
+        }
+      }
+
+      function stopResize() {
+        window.removeEventListener("mousemove", resize);
+        window.removeEventListener("mouseup", stopResize);
+      }
+    });
+  }
+
+  function openNoteModal(mark, highlightId, existingComment) {
+    closeNoteModal();
+
+    const overlay = document.createElement("div");
+    overlay.id = "custom-note-overlay";
+
+    const modal = document.createElement("div");
+    modal.id = "custom-note-modal";
+
+    modal.innerHTML = `
+      <h4>💬 Nota sull'evidenziazione</h4>
+      <textarea id="custom-note-text" placeholder="Scrivi o incolla qui un commento...">${escapeHtml(existingComment)}</textarea>
+      <div class="note-modal-actions">
+        <button class="note-modal-btn cancel" id="custom-note-cancel">Annulla</button>
+        <button class="note-modal-btn save" id="custom-note-save">Salva Nota</button>
+      </div>
+    `;
+
+    document.body.appendChild(overlay);
+    document.body.appendChild(modal);
+
+    const textarea = document.getElementById("custom-note-text");
+    textarea.focus();
+    textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+
+    document
+      .getElementById("custom-note-save")
+      .addEventListener("click", () => {
+        const newComment = textarea.value.trim();
+        mark.dataset.comment = newComment;
+        updateHighlightComment(highlightId, newComment);
+        closeNoteModal();
+
+        const noteBody = document.querySelector(
+          `.custom-floating-note[data-note-id="${highlightId}"] .floating-note-body`,
+        );
+        if (noteBody) {
+          if (newComment) {
+            noteBody.innerHTML = escapeHtml(newComment);
+          } else {
+            closeFloatingNoteById(highlightId);
+          }
+        }
+      });
+
+    document
+      .getElementById("custom-note-cancel")
+      .addEventListener("click", closeNoteModal);
+    overlay.addEventListener("click", closeNoteModal);
+  }
+
+  function closeNoteModal() {
+    const overlay = document.getElementById("custom-note-overlay");
+    const modal = document.getElementById("custom-note-modal");
+    if (overlay) overlay.remove();
+    if (modal) modal.remove();
+  }
+
+  function removeMenu() {
+    if (menuElement) {
+      menuElement.remove();
+      menuElement = null;
+    }
+  }
+
+  function removeActionMenu() {
+    if (actionMenuElement) {
+      actionMenuElement.remove();
+      actionMenuElement = null;
+    }
+  }
+
+  function applyHighlight(range, color, text) {
+    if (!range || !text) return;
+
+    const highlightId =
+      "hl_" + Date.now() + "_" + Math.random().toString(36).substr(2, 5);
+
+    try {
+      const mark = document.createElement("mark");
+      mark.className = "custom-web-highlight";
+      mark.style.backgroundColor = color;
+      mark.dataset.highlightId = highlightId;
+      mark.dataset.comment = "";
+
+      if (range.startContainer !== range.endContainer) {
+        const fragment = range.extractContents();
+        mark.appendChild(fragment);
+        range.insertNode(mark);
+      } else {
+        range.surroundContents(mark);
+      }
+
+      window.getSelection().removeAllRanges();
+
+      saveHighlightData({
+        id: highlightId,
+        url: normalizeUrl(window.location.href),
+        text: text,
+        color: color,
+        comment: "",
+        date: new Date().toISOString(),
+      });
+    } catch (err) {
+      console.error("[Evidenziatore] Errore durante l'evidenziazione:", err);
+    }
+  }
+
+  function deleteHighlight(markElement, highlightId) {
+    if (!markElement) return;
+
+    const parent = markElement.parentNode;
+    while (markElement.firstChild) {
+      parent.insertBefore(markElement.firstChild, markElement);
+    }
+    parent.removeChild(markElement);
+    parent.normalize();
+
+    chrome.storage.local.get(["web_highlights_db"], (result) => {
+      let list = result.web_highlights_db || [];
+      list = list.filter((item) => item.id !== highlightId);
+      chrome.storage.local.set({ web_highlights_db: list });
+    });
+  }
+
+  function updateHighlightComment(highlightId, commentText) {
+    chrome.storage.local.get(["web_highlights_db"], (result) => {
+      let list = result.web_highlights_db || [];
+      const target = list.find((item) => item.id === highlightId);
+      if (target) {
+        target.comment = commentText;
+        chrome.storage.local.set({ web_highlights_db: list });
+      }
+    });
+  }
+
+  function saveHighlightData(item) {
+    chrome.storage.local.get(["web_highlights_db"], (result) => {
+      const list = result.web_highlights_db || [];
+      list.push(item);
+      chrome.storage.local.set({ web_highlights_db: list });
+    });
+  }
+
+  function restoreHighlightsOnPage() {
+    const currentUrl = normalizeUrl(window.location.href);
+
+    chrome.storage.local.get(["web_highlights_db"], (result) => {
+      const list = result.web_highlights_db || [];
+      const pageHighlights = list.filter(
+        (item) => item.url && normalizeUrl(item.url) === currentUrl,
+      );
+
+      if (pageHighlights.length === 0) return;
+
+      pageHighlights.forEach((hl) => {
+        highlightTextInDOM(hl.text, hl.color, hl.id, hl.comment || "");
+      });
+    });
+  }
+
+  // Scorrimento fino all'evidenziazione con re-scansione dinamica del DOM
+  function getTargetHighlightId() {
+    try {
+      const url = new URL(window.location.href);
+
+      const fromSearch = url.searchParams.get("goto_hl");
+      if (fromSearch) return fromSearch;
+
+      const hashBody = url.hash.replace(/^#/, "");
+      for (const part of hashBody.split(/[&?]/)) {
+        if (part.startsWith("goto_hl=")) {
+          return decodeURIComponent(part.slice("goto_hl=".length));
+        }
+      }
+    } catch {
+      // URL non valido: nessun target
+    }
+    return null;
+  }
+
+  function checkAndScrollToTarget() {
+    const targetId = getTargetHighlightId();
+    if (!targetId) return;
+    let attempts = 0;
+    const maxAttempts = 30; // 30 tentativi a 500ms = 15 secondi totali
+
+    const interval = setInterval(() => {
+      attempts++;
+
+      // 1. Tenta di trovare il tag dell'evidenziazione nel DOM
+      let mark = document.querySelector(`[data-highlight-id="${targetId}"]`);
+
+      // 2. Se non c'è ancora, forza un ripristino per catturare testo caricato in ritardo
+      if (!mark) {
+        restoreHighlightsOnPage();
+        mark = document.querySelector(`[data-highlight-id="${targetId}"]`);
+      }
+
+      // 3. Quando trova l'elemento, esegue lo scroll morbido
+      if (mark) {
+        clearInterval(interval);
+
+        setTimeout(() => {
+          mark.scrollIntoView({ behavior: "smooth", block: "center" });
+
+          mark.style.transition = "transform 0.3s ease, box-shadow 0.3s ease";
+          mark.style.transform = "scale(1.15)";
+          mark.style.boxShadow = "0 0 16px rgba(255, 235, 59, 0.9)";
+
+          setTimeout(() => {
+            mark.style.transform = "none";
+            mark.style.boxShadow = "none";
+          }, 1200);
+
+          if (mark.dataset.comment) {
+            spawnFloatingNote(mark, targetId, mark.dataset.comment);
+          }
+        }, 300);
+      }
+
+      if (attempts >= maxAttempts) {
+        clearInterval(interval);
+      }
+    }, 500);
+  }
+
+  function highlightTextInDOM(text, color, id, comment) {
+    if (!text || document.querySelector(`[data-highlight-id="${id}"]`)) return;
+
+    const walker = document.createTreeWalker(
+      document.body,
+      NodeFilter.SHOW_TEXT,
+      null,
+      false,
+    );
+    let node;
+    while ((node = walker.nextNode())) {
+      const index = node.nodeValue.indexOf(text);
+      if (
+        index !== -1 &&
+        node.parentElement.tagName !== "SCRIPT" &&
+        node.parentElement.tagName !== "STYLE" &&
+        node.parentElement.tagName !== "MARK"
+      ) {
+        const range = document.createRange();
+        range.setStart(node, index);
+        range.setEnd(node, index + text.length);
+
+        const mark = document.createElement("mark");
+        mark.className = "custom-web-highlight";
+        mark.style.backgroundColor = color;
+        mark.dataset.highlightId = id;
+        mark.dataset.comment = comment || "";
+
+        try {
+          range.surroundContents(mark);
+        } catch (e) {}
+        break;
+      }
+    }
+  }
+
+  function escapeHtml(text) {
+    if (!text) return "";
+    return text
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#039;");
+  }
+
+  chrome.runtime.onMessage.addListener((request) => {
+    if (request.action === "RELOAD_HIGHLIGHTS") {
+      restoreHighlightsOnPage();
+    }
+  });
+
+  // Avvio iniziale e al caricamento completo di immagini/script
+  restoreHighlightsOnPage();
+  checkAndScrollToTarget();
+
+  window.addEventListener("load", () => {
+    restoreHighlightsOnPage();
+    checkAndScrollToTarget();
+  });
+
+  // Cambio di hash senza ricaricamento (anchor o route SPA): riallinea
+  // le evidenziazioni al nuovo URL normalizzato.
+  window.addEventListener("hashchange", () => {
+    restoreHighlightsOnPage();
+    checkAndScrollToTarget();
+  });
+})();
