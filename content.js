@@ -174,6 +174,37 @@
 
     menuElement.addEventListener("mousedown", (e) => e.preventDefault());
 
+    const stylesRow = document.createElement("div");
+    stylesRow.className = "highlighter-menu-row";
+
+    [
+      { decoration: "underline", label: "Sottolinea", preview: "U" },
+      { decoration: "strikethrough", label: "Barrato", preview: "S" },
+    ].forEach(({ decoration, label, preview }) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = `highlighter-style-btn highlighter-style-${decoration}`;
+      button.dataset.decoration = decoration;
+      button.title = label;
+      button.innerHTML = `<span class="highlighter-style-preview">${preview}</span><span>${label}</span>`;
+
+      button.addEventListener("click", (e) => {
+        e.stopPropagation();
+        applyHighlight(
+          capturedRange,
+          "transparent",
+          capturedText,
+          decoration,
+        );
+        removeMenu();
+      });
+
+      stylesRow.appendChild(button);
+    });
+
+    const colorsRow = document.createElement("div");
+    colorsRow.className = "highlighter-menu-row";
+
     COLORS.forEach((color) => {
       const dot = document.createElement("div");
       dot.className = "highlighter-color-dot";
@@ -182,22 +213,24 @@
 
       dot.addEventListener("click", (e) => {
         e.stopPropagation();
-        applyHighlight(capturedRange, color.hex, capturedText);
+        applyHighlight(capturedRange, color.hex, capturedText, "none");
         removeMenu();
       });
 
-      menuElement.appendChild(dot);
+      colorsRow.appendChild(dot);
     });
 
     const closeBtn = document.createElement("span");
     closeBtn.className = "highlighter-close-btn";
     closeBtn.innerText = "✕";
     closeBtn.onclick = removeMenu;
-    menuElement.appendChild(closeBtn);
+    colorsRow.appendChild(closeBtn);
 
+    menuElement.appendChild(stylesRow);
+    menuElement.appendChild(colorsRow);
     document.body.appendChild(menuElement);
 
-    const top = rect.top + window.scrollY - 42;
+    const top = rect.top + window.scrollY - menuElement.offsetHeight - 8;
     const left =
       rect.left + window.scrollX + rect.width / 2 - menuElement.offsetWidth / 2;
 
@@ -212,6 +245,7 @@
     const highlightId = mark.dataset.highlightId;
     const textToCopy = mark.innerText || mark.textContent;
     const currentComment = mark.dataset.comment || "";
+    const currentDecoration = mark.dataset.decoration || "none";
 
     actionMenuElement = document.createElement("div");
     actionMenuElement.id = "custom-highlight-action-menu";
@@ -238,6 +272,31 @@
       openNoteModal(mark, highlightId, currentComment);
     });
 
+    const styleButtons = [
+      { decoration: "underline", label: "Sottolinea", icon: "U" },
+      { decoration: "strikethrough", label: "Barrato", icon: "S" },
+    ].map(({ decoration, label, icon }) => {
+      const button = document.createElement("button");
+      button.className = `highlighter-action-btn highlighter-style-toggle${
+        currentDecoration === decoration ? " active" : ""
+      }`;
+      button.innerHTML = icon;
+      button.title = label;
+      button.setAttribute("aria-label", label);
+      button.setAttribute(
+        "aria-pressed",
+        String(currentDecoration === decoration),
+      );
+
+      button.addEventListener("click", (e) => {
+        e.stopPropagation();
+        toggleMarkDecoration(mark, decoration, highlightId);
+        removeActionMenu();
+      });
+
+      return button;
+    });
+
     const deleteBtn = document.createElement("button");
     deleteBtn.className = "highlighter-action-btn delete-btn";
     deleteBtn.innerHTML = "🗑️ Elimina";
@@ -251,6 +310,7 @@
 
     actionMenuElement.appendChild(copyBtn);
     actionMenuElement.appendChild(noteBtn);
+    styleButtons.forEach((button) => actionMenuElement.appendChild(button));
     actionMenuElement.appendChild(deleteBtn);
 
     document.body.appendChild(actionMenuElement);
@@ -530,8 +590,81 @@
     }
   }
 
-  function applyHighlight(range, color, text) {
+  function applyHighlightAppearance(mark, item) {
+    const color = item.color || COLORS[0].hex;
+    const isTransparent = color === "transparent";
+    mark.style.backgroundColor = isTransparent ? "transparent" : color;
+    mark.dataset.background = isTransparent ? "false" : "true";
+    mark.dataset.decoration = item.decoration || "none";
+    mark.dataset.comment = item.comment || "";
+  }
+
+  function getMarkForNode(node) {
+    const element =
+      node && node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
+    return element ? element.closest("mark.custom-web-highlight") : null;
+  }
+
+  function findMarkContainingRange(range) {
+    const startMark = getMarkForNode(range.startContainer);
+    const endMark = getMarkForNode(range.endContainer);
+    if (
+      startMark &&
+      startMark === endMark &&
+      startMark.contains(range.commonAncestorContainer)
+    ) {
+      return startMark;
+    }
+    return null;
+  }
+
+  function updateHighlightStyle(highlightId, decoration) {
+    chrome.storage.local.get(["web_highlights_db"], (result) => {
+      const list = result.web_highlights_db || [];
+      const target = list.find((item) => item.id === highlightId);
+      if (target) {
+        target.decoration = decoration;
+        if (decoration === "none" && target.color === "transparent") {
+          target.color = COLORS[0].hex;
+        }
+        chrome.storage.local.set({ web_highlights_db: list });
+      }
+    });
+  }
+
+  function toggleMarkDecoration(mark, decoration, highlightId) {
+    const current = mark.dataset.decoration || "none";
+    const next = current === decoration ? "none" : decoration;
+
+    // Una decorazione senza sfondo, se disattivata, diventerebbe invisibile.
+    if (next === "none" && mark.dataset.background === "false") {
+      deleteHighlight(mark, highlightId);
+      closeFloatingNoteById(highlightId);
+      return next;
+    }
+
+    mark.dataset.decoration = next;
+    updateHighlightStyle(highlightId, next);
+    return next;
+  }
+
+  function applyHighlight(range, color, text, decoration = "none") {
     if (!range || !text) return;
+
+    // Se la selezione è dentro un'evidenziazione esistente, una decorazione
+    // modifica quel mark invece di crearne uno annidato.
+    if (decoration !== "none") {
+      const existingMark = findMarkContainingRange(range);
+      if (existingMark) {
+        toggleMarkDecoration(
+          existingMark,
+          decoration,
+          existingMark.dataset.highlightId,
+        );
+        window.getSelection().removeAllRanges();
+        return;
+      }
+    }
 
     const highlightId =
       "hl_" + Date.now() + "_" + Math.random().toString(36).substr(2, 5);
@@ -539,9 +672,12 @@
     try {
       const mark = document.createElement("mark");
       mark.className = "custom-web-highlight";
-      mark.style.backgroundColor = color;
       mark.dataset.highlightId = highlightId;
-      mark.dataset.comment = "";
+      applyHighlightAppearance(mark, {
+        color,
+        decoration,
+        comment: "",
+      });
 
       if (range.startContainer !== range.endContainer) {
         const fragment = range.extractContents();
@@ -558,6 +694,7 @@
         url: normalizeUrl(window.location.href),
         text: text,
         color: color,
+        decoration: decoration,
         comment: "",
         date: new Date().toISOString(),
       });
@@ -614,7 +751,13 @@
       if (pageHighlights.length === 0) return;
 
       pageHighlights.forEach((hl) => {
-        highlightTextInDOM(hl.text, hl.color, hl.id, hl.comment || "");
+        highlightTextInDOM(
+          hl.text,
+          hl.color,
+          hl.id,
+          hl.comment || "",
+          hl.decoration || "none",
+        );
       });
     });
   }
@@ -685,7 +828,7 @@
     }, 500);
   }
 
-  function highlightTextInDOM(text, color, id, comment) {
+  function highlightTextInDOM(text, color, id, comment, decoration) {
     if (!text || document.querySelector(`[data-highlight-id="${id}"]`)) return;
 
     const walker = document.createTreeWalker(
@@ -709,9 +852,12 @@
 
         const mark = document.createElement("mark");
         mark.className = "custom-web-highlight";
-        mark.style.backgroundColor = color;
         mark.dataset.highlightId = id;
-        mark.dataset.comment = comment || "";
+        applyHighlightAppearance(mark, {
+          color,
+          decoration,
+          comment,
+        });
 
         try {
           range.surroundContents(mark);

@@ -125,13 +125,23 @@ document.addEventListener("DOMContentLoaded", () => {
     matches.forEach((item) => {
       const card = document.createElement("div");
       card.className = "result-card";
-      if (item.color) card.style.borderLeftColor = item.color;
+      if (item.color && item.color !== "transparent") {
+        card.style.borderLeftColor = item.color;
+      } else {
+        card.style.borderLeftColor = "#888";
+      }
 
       const escapedText = item.text ? escapeHtml(item.text) : "";
       const escapedComment = item.comment ? escapeHtml(item.comment) : "";
+      const decorationClass =
+        item.decoration === "underline"
+          ? " underline"
+          : item.decoration === "strikethrough"
+            ? " strikethrough"
+            : "";
 
       const textHtml = item.text
-        ? `<div class="result-text" title="${escapedText}">"${escapedText}"</div>`
+        ? `<div class="result-text${decorationClass}" title="${escapedText}">"${escapedText}"</div>`
         : "";
 
       const commentHtml = item.comment
