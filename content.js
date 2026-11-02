@@ -769,6 +769,221 @@
     });
   }
 
+  const UI_SELECTOR = [
+    "#custom-highlighter-menu",
+    "#custom-highlight-action-menu",
+    "#custom-highlight-tooltip",
+    "#custom-note-overlay",
+    "#custom-note-modal",
+    ".custom-floating-note",
+  ].join(", ");
+
+  const EXCLUDED_TEXT_TAGS = new Set([
+    "SCRIPT",
+    "STYLE",
+    "NOSCRIPT",
+    "TEXTAREA",
+    "INPUT",
+    "SELECT",
+    "OPTION",
+  ]);
+
+  const BLOCK_TAGS = new Set([
+    "ADDRESS",
+    "ARTICLE",
+    "ASIDE",
+    "BLOCKQUOTE",
+    "DD",
+    "DIV",
+    "DL",
+    "DT",
+    "FIELDSET",
+    "FIGCAPTION",
+    "FIGURE",
+    "FOOTER",
+    "FORM",
+    "H1",
+    "H2",
+    "H3",
+    "H4",
+    "H5",
+    "H6",
+    "HEADER",
+    "HR",
+    "LI",
+    "MAIN",
+    "NAV",
+    "OL",
+    "P",
+    "PRE",
+    "SECTION",
+    "TABLE",
+    "TBODY",
+    "TD",
+    "TFOOT",
+    "TH",
+    "THEAD",
+    "TR",
+    "UL",
+  ]);
+
+  function normalizeSpace(value) {
+    return String(value || "")
+      .replace(/[\s\u00a0]+/g, " ")
+      .trim();
+  }
+
+  function getBlockAncestor(node) {
+    let element = node.parentElement;
+    while (element && element !== document.body) {
+      if (BLOCK_TAGS.has(element.tagName)) return element;
+      element = element.parentElement;
+    }
+    return document.body;
+  }
+
+  /**
+   * Indice del testo della pagina: concatena i nodi di testo e mantiene la
+   * mappa carattere → nodo/offset, così una frase può essere ritrovata anche
+   * quando attraversa più elementi (es. <strong>...</strong>).
+   */
+  function buildTextIndex() {
+    const walker = document.createTreeWalker(
+      document.body,
+      NodeFilter.SHOW_TEXT,
+      {
+        acceptNode(node) {
+          if (!node.nodeValue || !node.nodeValue.trim()) {
+            return NodeFilter.FILTER_REJECT;
+          }
+          const parent = node.parentElement;
+          if (!parent) return NodeFilter.FILTER_REJECT;
+          if (EXCLUDED_TEXT_TAGS.has(parent.tagName)) {
+            return NodeFilter.FILTER_REJECT;
+          }
+          if (parent.closest(UI_SELECTOR)) return NodeFilter.FILTER_REJECT;
+          if (parent.isContentEditable) return NodeFilter.FILTER_REJECT;
+          return NodeFilter.FILTER_ACCEPT;
+        },
+      },
+      false,
+    );
+
+    let search = "";
+    const positions = [];
+    let lastBlock = null;
+    let node;
+
+    while ((node = walker.nextNode())) {
+      const block = getBlockAncestor(node);
+
+      // Separa blocchi diversi per non incollare la fine di un paragrafo
+      // all'inizio del successivo.
+      if (search && block !== lastBlock && search[search.length - 1] !== " ") {
+        search += " ";
+        positions.push({ node, offset: 0 });
+      }
+
+      const value = node.nodeValue;
+      for (let i = 0; i < value.length; i++) {
+        const char = value[i];
+        if (/[\s\u00a0]/.test(char)) {
+          if (search && search[search.length - 1] === " ") continue;
+          search += " ";
+        } else {
+          search += char;
+        }
+        positions.push({ node, offset: i });
+      }
+
+      lastBlock = block;
+    }
+
+    // Versione senza spazi: fallback per <br>, newline o spazi collassati.
+    let compact = "";
+    const compactMap = [];
+    for (let i = 0; i < search.length; i++) {
+      if (search[i] !== " ") {
+        compact += search[i];
+        compactMap.push(i);
+      }
+    }
+
+    return { search, positions, compact, compactMap };
+  }
+
+  function findMatches(index, needle) {
+    if (!needle) return [];
+
+    const matches = [];
+    let from = 0;
+    while (true) {
+      const at = index.search.indexOf(needle, from);
+      if (at === -1) break;
+      matches.push({ start: at, length: needle.length });
+      from = at + Math.max(1, needle.length);
+    }
+    if (matches.length > 0 || !needle.includes(" ")) return matches;
+
+    const compactNeedle = needle.replace(/ /g, "");
+    if (!compactNeedle) return [];
+
+    let compactFrom = 0;
+    while (true) {
+      const at = index.compact.indexOf(compactNeedle, compactFrom);
+      if (at === -1) break;
+      const start = index.compactMap[at];
+      const end = index.compactMap[at + compactNeedle.length - 1];
+      if (start !== undefined && end !== undefined) {
+        matches.push({ start, length: end - start + 1 });
+      }
+      compactFrom = at + Math.max(1, compactNeedle.length);
+    }
+    return matches;
+  }
+
+  function rangeFromMatch(index, start, length) {
+    const startPosition = index.positions[start];
+    const endPosition = index.positions[start + length - 1];
+    if (!startPosition || !endPosition) return null;
+
+    const range = document.createRange();
+    try {
+      range.setStart(startPosition.node, startPosition.offset);
+      range.setEnd(endPosition.node, endPosition.offset + 1);
+    } catch {
+      return null;
+    }
+    return range;
+  }
+
+  function isInsideExistingMark(range) {
+    const element =
+      range.startContainer.nodeType === Node.ELEMENT_NODE
+        ? range.startContainer
+        : range.startContainer.parentElement;
+    return Boolean(element && element.closest("mark.custom-web-highlight"));
+  }
+
+  function pickBestMatch(index, matches) {
+    for (const match of matches) {
+      const range = rangeFromMatch(index, match.start, match.length);
+      if (!range || isInsideExistingMark(range)) continue;
+      return range;
+    }
+    return null;
+  }
+
+  function applyRange(range, mark) {
+    if (range.startContainer === range.endContainer) {
+      range.surroundContents(mark);
+    } else {
+      const fragment = range.extractContents();
+      mark.appendChild(fragment);
+      range.insertNode(mark);
+    }
+  }
+
   // Scorrimento fino all'evidenziazione con re-scansione dinamica del DOM
   function getTargetHighlightId() {
     try {
@@ -838,39 +1053,29 @@
   function highlightTextInDOM(text, color, id, comment, decoration) {
     if (!text || document.querySelector(`[data-highlight-id="${id}"]`)) return;
 
-    const walker = document.createTreeWalker(
-      document.body,
-      NodeFilter.SHOW_TEXT,
-      null,
-      false,
-    );
-    let node;
-    while ((node = walker.nextNode())) {
-      const index = node.nodeValue.indexOf(text);
-      if (
-        index !== -1 &&
-        node.parentElement.tagName !== "SCRIPT" &&
-        node.parentElement.tagName !== "STYLE" &&
-        node.parentElement.tagName !== "MARK"
-      ) {
-        const range = document.createRange();
-        range.setStart(node, index);
-        range.setEnd(node, index + text.length);
+    const needle = normalizeSpace(text);
+    if (!needle) return;
 
-        const mark = document.createElement("mark");
-        mark.className = "custom-web-highlight";
-        mark.dataset.highlightId = id;
-        applyHighlightAppearance(mark, {
-          color,
-          decoration,
-          comment,
-        });
+    const index = buildTextIndex();
+    const matches = findMatches(index, needle);
+    if (matches.length === 0) return;
 
-        try {
-          range.surroundContents(mark);
-        } catch (e) {}
-        break;
-      }
+    const range = pickBestMatch(index, matches);
+    if (!range) return;
+
+    const mark = document.createElement("mark");
+    mark.className = "custom-web-highlight";
+    mark.dataset.highlightId = id;
+    applyHighlightAppearance(mark, {
+      color,
+      decoration,
+      comment,
+    });
+
+    try {
+      applyRange(range, mark);
+    } catch (error) {
+      console.warn("[Evidenziatore] Ripristino non riuscito:", error);
     }
   }
 
