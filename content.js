@@ -134,7 +134,7 @@
         <span>💬 Nota salvata</span>
         <button class="tooltip-pin-btn" title="Rendi fluttuante sullo schermo">📌</button>
       </div>
-      <div>${escapeHtml(text)}</div>
+      <div class="highlighter-tooltip-body">${escapeHtml(text)}</div>
     `;
 
     tooltip.style.display = "block";
@@ -529,7 +529,7 @@
 
     modal.innerHTML = `
       <h4>💬 Nota sull'evidenziazione</h4>
-      <textarea id="custom-note-text" placeholder="Scrivi o incolla qui un commento...">${escapeHtml(existingComment)}</textarea>
+      <textarea id="custom-note-text" placeholder="Scrivi o incolla qui un commento..."></textarea>
       <div class="note-modal-actions">
         <button class="note-modal-btn cancel" id="custom-note-cancel">Annulla</button>
         <button class="note-modal-btn save" id="custom-note-save">Salva Nota</button>
@@ -540,13 +540,20 @@
     document.body.appendChild(modal);
 
     const textarea = document.getElementById("custom-note-text");
+
+    // Impostare .value conserva esattamente newline, tabulazioni e spazi
+    // iniziali della nota.
+    textarea.value = existingComment || "";
     textarea.focus();
     textarea.setSelectionRange(textarea.value.length, textarea.value.length);
 
     document
       .getElementById("custom-note-save")
       .addEventListener("click", () => {
-        const newComment = textarea.value.trim();
+        // Consideriamo vuota solo una nota fatta di soli spazi: non usiamo
+        // trim() sul contenuto per non perdere l'indentazione.
+        const newComment =
+          textarea.value.trim() === "" ? "" : textarea.value;
         mark.dataset.comment = newComment;
         updateHighlightComment(highlightId, newComment);
         closeNoteModal();
@@ -556,7 +563,7 @@
         );
         if (noteBody) {
           if (newComment) {
-            noteBody.innerHTML = escapeHtml(newComment);
+            noteBody.textContent = newComment;
           } else {
             closeFloatingNoteById(highlightId);
           }
