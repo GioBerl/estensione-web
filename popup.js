@@ -105,21 +105,39 @@ document.addEventListener("DOMContentLoaded", () => {
       return;
     }
 
-    // Con il campo di ricerca vuoto mostriamo tutte le note salvate.
+    const timestamp = (item) => {
+      const value = Date.parse(item.date || "");
+      return Number.isNaN(value) ? 0 : value;
+    };
+
+    // Ordina dalla più recente alla più vecchia.
+    const sorted = [...allHighlights].sort(
+      (a, b) => timestamp(b) - timestamp(a),
+    );
+
+    // Con il campo di ricerca vuoto mostriamo solo le ultime 5;
+    // durante una ricerca mostriamo tutti i risultati corrispondenti.
     const matches = query
-      ? allHighlights.filter((item) => {
+      ? sorted.filter((item) => {
           const textMatch =
             item.text && item.text.toLowerCase().includes(query);
           const commentMatch =
             item.comment && item.comment.toLowerCase().includes(query);
           return textMatch || commentMatch;
         })
-      : allHighlights;
+      : sorted.slice(0, 5);
 
     if (matches.length === 0) {
       searchResultsElem.innerHTML =
         '<div class="no-results">Nessun risultato trovato.</div>';
       return;
+    }
+
+    if (!query && allHighlights.length > 5) {
+      const info = document.createElement("div");
+      info.className = "results-info";
+      info.innerText = `Ultime 5 di ${allHighlights.length} evidenziazioni`;
+      searchResultsElem.appendChild(info);
     }
 
     matches.forEach((item) => {
