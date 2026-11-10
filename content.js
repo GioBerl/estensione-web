@@ -676,6 +676,9 @@
     const highlightId =
       "hl_" + Date.now() + "_" + Math.random().toString(36).substr(2, 5);
 
+    // Il contesto va letto prima di modificare il DOM con il <mark>.
+    const anchor = extractAnchor(range);
+
     try {
       const mark = document.createElement("mark");
       mark.className = "custom-web-highlight";
@@ -704,6 +707,8 @@
         decoration: decoration,
         comment: "",
         date: new Date().toISOString(),
+        prefix: anchor.prefix,
+        suffix: anchor.suffix,
       });
     } catch (err) {
       console.error("[Evidenziatore] Errore durante l'evidenziazione:", err);
@@ -746,7 +751,44 @@
     });
   }
 
-  function restoreHighlightsOnPage() {
+  // Un solo ripristino alla volta: gli eventi (avvio, load, hashchange,
+  // messaggi dal popup, polling del deep-link) possono sovrapporsi e
+  // altrimenti duplicherebbero l'indicizzazione della pagina.
+  let restoreTimer = null;
+  let restoreInFlight = false;
+  let restoreAgain = false;
+
+  function runRestore() {
+    if (restoreInFlight) {
+      restoreAgain = true;
+      return;
+    }
+    restoreInFlight = true;
+    try {
+      restoreHighlightsOnPage(() => {
+        restoreInFlight = false;
+        if (restoreAgain) {
+          restoreAgain = false;
+          runRestore();
+        }
+      });
+    } catch (error) {
+      // Non lasciare il ripristino bloccato per sempre in caso di errore.
+      restoreInFlight = false;
+      console.warn("[Evidenziatore] Ripristino non riuscito:", error);
+    }
+  }
+
+  function scheduleRestore() {
+    if (restoreTimer !== null) return;
+    restoreTimer = window.setTimeout(() => {
+      restoreTimer = null;
+      runRestore();
+    }, 150);
+  }
+
+  function restoreHighlightsOnPage(done) {
+    const finish = typeof done === "function" ? done : () => {};
     const currentUrl = normalizeUrl(window.location.href);
 
     chrome.storage.local.get(["web_highlights_db"], (result) => {
@@ -755,17 +797,24 @@
         (item) => item.url && normalizeUrl(item.url) === currentUrl,
       );
 
-      if (pageHighlights.length === 0) return;
+      // Considera solo le evidenziazioni non ancora presenti nel DOM.
+      const pending = pageHighlights.filter(
+        (item) => !document.querySelector(`[data-highlight-id="${item.id}"]`),
+      );
 
-      pageHighlights.forEach((hl) => {
-        highlightTextInDOM(
-          hl.text,
-          hl.color,
-          hl.id,
-          hl.comment || "",
-          hl.decoration || "none",
-        );
-      });
+      if (pending.length === 0) {
+        finish();
+        return;
+      }
+
+      const index = buildTextIndex();
+      if (index.search.length === 0) {
+        finish();
+        return;
+      }
+
+      applyPendingHighlights(index, pending);
+      finish();
     });
   }
 
@@ -842,13 +891,26 @@
     return document.body;
   }
 
-  /**
-   * Indice del testo della pagina: concatena i nodi di testo e mantiene la
-   * mappa carattere → nodo/offset, così una frase può essere ritrovata anche
-   * quando attraversa più elementi (es. <strong>...</strong>).
-   */
-  function buildTextIndex() {
-    const walker = document.createTreeWalker(
+  // Equivalente di /[\s\u00a0]/ ma senza regex per singolo carattere.
+  function isWhitespaceCode(code) {
+    return (
+      (code >= 9 && code <= 13) ||
+      code === 32 ||
+      code === 160 ||
+      code === 0x1680 ||
+      (code >= 0x2000 && code <= 0x200a) ||
+      code === 0x2028 ||
+      code === 0x2029 ||
+      code === 0x202f ||
+      code === 0x205f ||
+      code === 0x3000 ||
+      code === 0xfeff
+    );
+  }
+
+  // Testo visibile della pagina (stesse esclusioni usate da buildTextIndex).
+  function createTextWalker() {
+    return document.createTreeWalker(
       document.body,
       NodeFilter.SHOW_TEXT,
       {
@@ -868,48 +930,217 @@
       },
       false,
     );
+  }
 
-    let search = "";
-    const positions = [];
+  // Ancoraggio dell'evidenziazione: si salvano i caratteri che precedono e
+  // seguono il testo (senza spazi) così al ripristino si può distinguere
+  // l'occorrenza giusta da altre identiche sparse nella pagina.
+  const ANCHOR_CONTEXT_LENGTH = 40;
+  const ANCHOR_CONTEXT_WINDOW = 1000;
+
+  function stripSpaces(value) {
+    return String(value || "").replace(/[\s\u00a0]+/g, "");
+  }
+
+  function collectTextBackward(node, offset, maxChars) {
+    if (!node) return "";
+
+    if (node.nodeType !== Node.TEXT_NODE) {
+      const range = document.createRange();
+      try {
+        range.setStart(document.body, 0);
+        range.setEnd(node, offset);
+      } catch {
+        return "";
+      }
+      return stripSpaces(range.toString()).slice(-maxChars);
+    }
+
+    const walker = createTextWalker();
+    walker.currentNode = node;
+
+    let text = stripSpaces(node.nodeValue.slice(0, offset));
+    while (text.length < maxChars) {
+      const previous = walker.previousNode();
+      if (!previous) break;
+      text = stripSpaces(previous.nodeValue) + text;
+    }
+    return text.slice(-maxChars);
+  }
+
+  function collectTextForward(node, offset, maxChars) {
+    if (!node) return "";
+
+    if (node.nodeType !== Node.TEXT_NODE) {
+      const range = document.createRange();
+      try {
+        range.setStart(node, offset);
+        range.setEnd(document.body, document.body.childNodes.length);
+      } catch {
+        return "";
+      }
+      return stripSpaces(range.toString()).slice(0, maxChars);
+    }
+
+    const walker = createTextWalker();
+    walker.currentNode = node;
+
+    let text = stripSpaces(node.nodeValue.slice(offset));
+    while (text.length < maxChars) {
+      const next = walker.nextNode();
+      if (!next) break;
+      text += stripSpaces(next.nodeValue);
+    }
+    return text.slice(0, maxChars);
+  }
+
+  function extractAnchor(range) {
+    return {
+      prefix: collectTextBackward(
+        range.startContainer,
+        range.startOffset,
+        ANCHOR_CONTEXT_LENGTH,
+      ),
+      suffix: collectTextForward(
+        range.endContainer,
+        range.endOffset,
+        ANCHOR_CONTEXT_LENGTH,
+      ),
+    };
+  }
+
+  // Quanti caratteri del contesto salvato coincidono con il contesto di questa
+  // occorrenza (0 = nessuna informazione utile).
+  function anchorScore(index, start, length, anchor) {
+    const search = index.search;
+    const contextBefore = stripSpaces(
+      search.slice(Math.max(0, start - ANCHOR_CONTEXT_WINDOW), start),
+    );
+    const contextAfter = stripSpaces(
+      search.slice(
+        start + length,
+        Math.min(search.length, start + length + ANCHOR_CONTEXT_WINDOW),
+      ),
+    );
+
+    const prefix = anchor.prefix || "";
+    const suffix = anchor.suffix || "";
+    let score = 0;
+
+    const prefixLength = Math.min(prefix.length, contextBefore.length);
+    for (let i = 0; i < prefixLength; i++) {
+      const prefixChar = prefix[prefix.length - 1 - i];
+      const contextChar = contextBefore[contextBefore.length - 1 - i];
+      if (prefixChar !== contextChar) break;
+      score += 1;
+    }
+
+    const suffixLength = Math.min(suffix.length, contextAfter.length);
+    for (let i = 0; i < suffixLength; i++) {
+      if (suffix[i] !== contextAfter[i]) break;
+      score += 1;
+    }
+
+    return score;
+  }
+
+  /**
+   * Indice del testo della pagina: concatena i nodi di testo e mantiene
+   * l'associazione posizione → nodo/offset in array tipizzati, così una
+   * frase può essere ritrovata anche quando attraversa più elementi
+   * (es. <strong>...</strong>).
+   *
+   * La costruzione è lineare nel testo: niente concatenazione carattere per
+   * carattere e niente oggetti per carattere, che rendevano l'operazione
+   * O(n²) e bloccavano le pagine molto lunghe.
+   */
+  function buildTextIndex() {
+    const walker = createTextWalker();
+
+    const parts = [];
+    const compactParts = [];
+    const nodes = [];
+    const nodeStarts = [];
+    const offsets = [];
+    const compactMap = [];
+    const blockCache = new WeakMap();
+
+    let length = 0;
     let lastBlock = null;
-    let node;
+    let lastWasSpace = false;
+    let currentNode = null;
 
+    function ensureNodeStart(node, at) {
+      if (currentNode === node) return;
+      currentNode = node;
+      nodes.push(node);
+      nodeStarts.push(at);
+    }
+
+    function appendRun(node, from, to) {
+      ensureNodeStart(node, length);
+      const chunk = node.nodeValue.slice(from, to);
+      parts.push(chunk);
+      compactParts.push(chunk);
+      for (let i = from; i < to; i++) {
+        offsets.push(i);
+        compactMap.push(length + (i - from));
+      }
+      length += to - from;
+      lastWasSpace = false;
+    }
+
+    let node;
     while ((node = walker.nextNode())) {
-      const block = getBlockAncestor(node);
+      const parent = node.parentElement;
+      let block = blockCache.get(parent);
+      if (block === undefined) {
+        block = getBlockAncestor(node);
+        blockCache.set(parent, block);
+      }
 
       // Separa blocchi diversi per non incollare la fine di un paragrafo
       // all'inizio del successivo.
-      if (search && block !== lastBlock && search[search.length - 1] !== " ") {
-        search += " ";
-        positions.push({ node, offset: 0 });
+      if (length > 0 && block !== lastBlock && !lastWasSpace) {
+        parts.push(" ");
+        offsets.push(offsets[offsets.length - 1]);
+        length++;
+        lastWasSpace = true;
       }
+      lastBlock = block;
 
       const value = node.nodeValue;
+      let runStart = -1;
+
       for (let i = 0; i < value.length; i++) {
-        const char = value[i];
-        if (/[\s\u00a0]/.test(char)) {
-          if (search && search[search.length - 1] === " ") continue;
-          search += " ";
-        } else {
-          search += char;
+        if (isWhitespaceCode(value.charCodeAt(i))) {
+          if (runStart !== -1) {
+            appendRun(node, runStart, i);
+            runStart = -1;
+          }
+          // Spazi consecutivi: collassano in uno solo.
+          if (lastWasSpace) continue;
+          ensureNodeStart(node, length);
+          parts.push(" ");
+          offsets.push(i);
+          length++;
+          lastWasSpace = true;
+        } else if (runStart === -1) {
+          runStart = i;
         }
-        positions.push({ node, offset: i });
       }
 
-      lastBlock = block;
+      if (runStart !== -1) appendRun(node, runStart, value.length);
     }
 
-    // Versione senza spazi: fallback per <br>, newline o spazi collassati.
-    let compact = "";
-    const compactMap = [];
-    for (let i = 0; i < search.length; i++) {
-      if (search[i] !== " ") {
-        compact += search[i];
-        compactMap.push(i);
-      }
-    }
-
-    return { search, positions, compact, compactMap };
+    return {
+      search: parts.join(""),
+      compact: compactParts.join(""),
+      nodes,
+      nodeStarts: Uint32Array.from(nodeStarts),
+      offsets: Uint32Array.from(offsets),
+      compactMap: Uint32Array.from(compactMap),
+    };
   }
 
   function findMatches(index, needle) {
@@ -942,36 +1173,61 @@
     return matches;
   }
 
-  function rangeFromMatch(index, start, length) {
-    const startPosition = index.positions[start];
-    const endPosition = index.positions[start + length - 1];
-    if (!startPosition || !endPosition) return null;
+  // Converte una posizione della stringa normalizzata in nodo di testo +
+  // offset. Ritorna null se la mappa non è più valida, cioè se il nodo di
+  // testo è stato spezzato da un'evidenziazione applicata nel frattempo.
+  function resolveIndexPosition(index, position) {
+    const starts = index.nodeStarts;
+    if (
+      position < 0 ||
+      position >= index.search.length ||
+      starts.length === 0
+    ) {
+      return null;
+    }
+
+    let low = 0;
+    let high = starts.length - 1;
+    let found = -1;
+    while (low <= high) {
+      const mid = (low + high) >> 1;
+      if (starts[mid] <= position) {
+        found = mid;
+        low = mid + 1;
+      } else {
+        high = mid - 1;
+      }
+    }
+    if (found < 0) return null;
+
+    const node = index.nodes[found];
+    if (!node || node.nodeType !== Node.TEXT_NODE) return null;
+
+    const offset = index.offsets[position];
+    if (offset >= node.nodeValue.length) return null;
+
+    return { node, offset };
+  }
+
+  function positionInsideMark(at) {
+    const element =
+      at.node.nodeType === Node.ELEMENT_NODE ? at.node : at.node.parentElement;
+    return Boolean(element && element.closest("mark.custom-web-highlight"));
+  }
+
+  function rangeFromPositions(index, start, length) {
+    const startAt = resolveIndexPosition(index, start);
+    const endAt = resolveIndexPosition(index, start + length - 1);
+    if (!startAt || !endAt) return null;
 
     const range = document.createRange();
     try {
-      range.setStart(startPosition.node, startPosition.offset);
-      range.setEnd(endPosition.node, endPosition.offset + 1);
+      range.setStart(startAt.node, startAt.offset);
+      range.setEnd(endAt.node, endAt.offset + 1);
     } catch {
       return null;
     }
     return range;
-  }
-
-  function isInsideExistingMark(range) {
-    const element =
-      range.startContainer.nodeType === Node.ELEMENT_NODE
-        ? range.startContainer
-        : range.startContainer.parentElement;
-    return Boolean(element && element.closest("mark.custom-web-highlight"));
-  }
-
-  function pickBestMatch(index, matches) {
-    for (const match of matches) {
-      const range = rangeFromMatch(index, match.start, match.length);
-      if (!range || isInsideExistingMark(range)) continue;
-      return range;
-    }
-    return null;
   }
 
   function applyRange(range, mark) {
@@ -1018,7 +1274,7 @@
 
       // 2. Se non c'è ancora, forza un ripristino per catturare testo caricato in ritardo
       if (!mark) {
-        restoreHighlightsOnPage();
+        runRestore();
         mark = document.querySelector(`[data-highlight-id="${targetId}"]`);
       }
 
@@ -1050,33 +1306,98 @@
     }, 500);
   }
 
-  function highlightTextInDOM(text, color, id, comment, decoration) {
-    if (!text || document.querySelector(`[data-highlight-id="${id}"]`)) return;
+  function rangeOverlapsClaimed(claimed, start, length) {
+    const end = start + length;
+    for (let pos = start; pos < end; pos++) {
+      if (claimed.has(pos)) return true;
+    }
+    return false;
+  }
 
-    const needle = normalizeSpace(text);
-    if (!needle) return;
+  function claimRange(claimed, start, length) {
+    const end = start + length;
+    for (let pos = start; pos < end; pos++) claimed.add(pos);
+  }
 
-    const index = buildTextIndex();
-    const matches = findMatches(index, needle);
-    if (matches.length === 0) return;
+  function applyPendingHighlights(index, pending) {
+    const claimed = new Set();
+    const plan = [];
 
-    const range = pickBestMatch(index, matches);
-    if (!range) return;
+    // Prima le evidenziazioni con ancoraggio (sanno dove stanno), poi quelle
+    // senza contesto salvato che si accontentano della prima occorrenza libera.
+    const ordered = [
+      ...pending.filter((item) => item.prefix || item.suffix),
+      ...pending.filter((item) => !item.prefix && !item.suffix),
+    ];
 
-    const mark = document.createElement("mark");
-    mark.className = "custom-web-highlight";
-    mark.dataset.highlightId = id;
-    applyHighlightAppearance(mark, {
-      color,
-      decoration,
-      comment,
+    ordered.forEach((item) => {
+      const needle = normalizeSpace(item.text);
+      if (!needle) return;
+
+      const matches = findMatches(index, needle);
+      if (matches.length === 0) return;
+
+      const anchor = {
+        prefix: typeof item.prefix === "string" ? item.prefix : "",
+        suffix: typeof item.suffix === "string" ? item.suffix : "",
+      };
+      const maxScore = anchor.prefix.length + anchor.suffix.length;
+
+      let best = null;
+      let bestScore = -1;
+
+      for (const match of matches) {
+        const startAt = resolveIndexPosition(index, match.start);
+        if (!startAt || positionInsideMark(startAt)) continue;
+        if (rangeOverlapsClaimed(claimed, match.start, match.length)) continue;
+
+        // Senza contesto salvato (evidenziazioni delle versioni precedenti)
+        // resta il vecchio criterio: prima occorrenza libera.
+        const score =
+          maxScore > 0
+            ? anchorScore(index, match.start, match.length, anchor)
+            : 0;
+
+        if (score > bestScore) {
+          bestScore = score;
+          best = match;
+        }
+        if (maxScore > 0 && bestScore >= maxScore) break;
+      }
+
+      if (!best) return;
+
+      claimRange(claimed, best.start, best.length);
+      plan.push({ item, start: best.start, length: best.length });
     });
 
-    try {
-      applyRange(range, mark);
-    } catch (error) {
-      console.warn("[Evidenziatore] Ripristino non riuscito:", error);
-    }
+    if (plan.length === 0) return;
+
+    // Applica dal fondo della pagina verso l'inizio: avvolgere un testo in
+    // <mark> spezza i nodi di testo, ma solo dopo la posizione corrente.
+    // Così tutte le posizioni ancora da applicare restano valide e basta un
+    // unico indice per l'intera passata.
+    plan.sort((a, b) => b.start - a.start);
+
+    plan.forEach(({ item, start, length }) => {
+      const range = rangeFromPositions(index, start, length);
+      if (!range) return;
+
+      const mark = document.createElement("mark");
+      mark.className = "custom-web-highlight";
+      mark.dataset.highlightId = item.id;
+      applyHighlightAppearance(mark, {
+        color: item.color,
+        decoration: item.decoration || "none",
+        comment: item.comment || "",
+      });
+
+      try {
+        applyRange(range, mark);
+      } catch (error) {
+        console.warn("[Evidenziatore] Ripristino non riuscito:", error);
+      }
+    });
   }
 
   function escapeHtml(text) {
@@ -1091,23 +1412,24 @@
 
   chrome.runtime.onMessage.addListener((request) => {
     if (request.action === "RELOAD_HIGHLIGHTS") {
-      restoreHighlightsOnPage();
+      scheduleRestore();
     }
   });
 
-  // Avvio iniziale e al caricamento completo di immagini/script
-  restoreHighlightsOnPage();
+  // Avvio iniziale e al caricamento completo di immagini/script.
+  // Il ripristino è debounced, così eventi ravvicinati non duplicano il lavoro.
+  scheduleRestore();
   checkAndScrollToTarget();
 
   window.addEventListener("load", () => {
-    restoreHighlightsOnPage();
+    scheduleRestore();
     checkAndScrollToTarget();
   });
 
   // Cambio di hash senza ricaricamento (anchor o route SPA): riallinea
   // le evidenziazioni al nuovo URL normalizzato.
   window.addEventListener("hashchange", () => {
-    restoreHighlightsOnPage();
+    scheduleRestore();
     checkAndScrollToTarget();
   });
 })();
