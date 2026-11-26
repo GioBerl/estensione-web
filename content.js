@@ -9,12 +9,35 @@
     { name: "Arancione", hex: "#ffcc80" },
   ];
 
+  const UNIVERSAL_COLOR = "#d8d8d8";
+  const UNIVERSAL_MAX_OCCURRENCES = 500;
+  const UNIVERSAL_WORD_CHAR_RE = /[\p{L}\p{N}_]/u;
+  const UNIVERSAL_REFRESH_DEBOUNCE_MS = 600;
+  const UNIVERSAL_REFRESH_MIN_INTERVAL_MS = 1500;
+  const UNIVERSAL_OBSERVER_OPTIONS = {
+    childList: true,
+    subtree: true,
+    characterData: true,
+  };
+
   let menuElement = null;
   let actionMenuElement = null;
   let tooltipElement = null;
   let tooltipHideTimeout = null;
   let capturedRange = null;
   let capturedText = "";
+
+  let universalTooltipElement = null;
+  let universalTooltipMark = null;
+  let universalRules = new Map();
+  let universalObserver = null;
+  let universalObserverPauseDepth = 0;
+  let universalRefreshTimer = null;
+  let universalRefreshMode = null;
+  let universalLastRefresh = 0;
+  let universalSyncNeeded = true;
+  let toastElement = null;
+  let toastTimeout = null;
 
   // Normalizza un URL per il confronto tra pagine.
   // - ignora gli hash "anchor" (#sezione), così l'evidenziazione si ritrova
@@ -66,6 +89,7 @@
       (menuElement && menuElement.contains(e.target)) ||
       (actionMenuElement && actionMenuElement.contains(e.target)) ||
       (tooltipElement && tooltipElement.contains(e.target)) ||
+      (universalTooltipElement && universalTooltipElement.contains(e.target)) ||
       e.target.closest(".custom-floating-note") ||
       document.getElementById("custom-note-modal")
     ) {
@@ -86,7 +110,7 @@
     }
   });
 
-  // 2. Click su un'evidenziazione
+  // 2. Click su un'evidenziazione o su un'occorrenza universale
   document.addEventListener("click", (e) => {
     const mark = e.target.closest("mark.custom-web-highlight");
 
@@ -94,13 +118,37 @@
       e.stopPropagation();
       removeMenu();
       hideTooltip(true);
+      hideUniversalTooltip(true);
       showActionMenuForMark(mark);
-    } else if (actionMenuElement && !actionMenuElement.contains(e.target)) {
+      return;
+    }
+
+    const universalMark = e.target.closest("mark.custom-universal-highlight");
+    if (universalMark) {
+      // La definizione si apre al clic: evitiamo anche che un'occorrenza
+      // dentro un link faccia navigare la pagina.
+      e.preventDefault();
+      e.stopPropagation();
+      removeMenu();
+      removeActionMenu();
+      toggleUniversalTooltip(universalMark);
+      return;
+    }
+
+    // I clic interni al popup (es. il pulsante di chiusura) non devono
+    // chiuderlo prima che il suo handler sia eseguito.
+    if (universalTooltipElement && universalTooltipElement.contains(e.target)) {
+      return;
+    }
+
+    hideUniversalTooltip(true);
+
+    if (actionMenuElement && !actionMenuElement.contains(e.target)) {
       removeActionMenu();
     }
   });
 
-  // 3. Passage mouseover su un'evidenziazione
+  // 3. Passage mouseover su un'evidenziazione normale
   document.addEventListener("mouseover", (e) => {
     const mark = e.target.closest("mark.custom-web-highlight");
     if (mark && mark.dataset.comment) {
@@ -119,6 +167,22 @@
     }
   });
 
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      hideUniversalTooltip(true);
+      return;
+    }
+
+    const badge = e.target.closest(".custom-universal-badge");
+    if (badge && (e.key === "Enter" || e.key === " ")) {
+      const universalMark = badge.closest("mark.custom-universal-highlight");
+      if (universalMark) {
+        e.preventDefault();
+        toggleUniversalTooltip(universalMark);
+      }
+    }
+  });
+
   function startTooltipHideTimer() {
     if (tooltipHideTimeout) clearTimeout(tooltipHideTimeout);
     tooltipHideTimeout = setTimeout(() => {
@@ -127,6 +191,7 @@
   }
 
   function showTooltip(mark, text) {
+    hideUniversalTooltip(true);
     const tooltip = getOrCreateTooltip();
 
     tooltip.innerHTML = `
@@ -161,6 +226,155 @@
       if (tooltipHideTimeout) clearTimeout(tooltipHideTimeout);
       tooltipElement.style.display = "none";
     }
+  }
+
+  function getOrCreateUniversalTooltip() {
+    if (!universalTooltipElement) {
+      universalTooltipElement = document.createElement("div");
+      universalTooltipElement.id = "custom-universal-tooltip";
+      document.body.appendChild(universalTooltipElement);
+    }
+    return universalTooltipElement;
+  }
+
+  function showUniversalTooltip(mark, anchor, sourceId) {
+    const rule = universalRules.get(sourceId);
+    const definition = rule ? rule.comment : mark.dataset.definition || "";
+    const term = rule ? rule.text : mark.dataset.universalTerm || "";
+
+    hideTooltip(true);
+
+    const tooltip = getOrCreateUniversalTooltip();
+    tooltip.dataset.sourceId = sourceId;
+    tooltip.innerHTML = `
+      <div class="universal-tooltip-header">
+        <span>❓ Definizione</span>
+        ${term ? `<span class="universal-tooltip-term">${escapeHtml(term)}</span>` : ""}
+        <button class="universal-tooltip-close" type="button" title="Chiudi definizione" aria-label="Chiudi definizione">✕</button>
+      </div>
+      <div class="universal-tooltip-body">${
+        definition.trim()
+          ? escapeHtml(definition)
+          : "Nessuna definizione impostata."
+      }</div>
+    `;
+
+    tooltip
+      .querySelector(".universal-tooltip-close")
+      .addEventListener("click", (e) => {
+        e.stopPropagation();
+        hideUniversalTooltip(true);
+      });
+
+    if (universalTooltipMark && universalTooltipMark !== mark) {
+      universalTooltipMark.classList.remove("custom-universal-active");
+    }
+    universalTooltipMark = mark;
+    mark.classList.add("custom-universal-active");
+
+    // Posiziona prima il tooltip fuori schermo per misurarne le dimensioni.
+    tooltip.style.display = "block";
+    tooltip.style.top = "0px";
+    tooltip.style.left = "0px";
+
+    const rect = anchor.getBoundingClientRect();
+    let top = rect.bottom + window.scrollY + 6;
+    const left = Math.max(10, rect.left + window.scrollX);
+
+    tooltip.style.top = `${top}px`;
+    tooltip.style.left = `${left}px`;
+
+    const maxLeft =
+      window.scrollX +
+      document.documentElement.clientWidth -
+      tooltip.offsetWidth -
+      10;
+    if (left > maxLeft) {
+      tooltip.style.left = `${Math.max(10, maxLeft)}px`;
+    }
+
+    // Se non c'è spazio sotto, apri il popup sopra l'occorrenza.
+    const viewportBottom =
+      window.scrollY + document.documentElement.clientHeight;
+    if (top + tooltip.offsetHeight > viewportBottom - 10) {
+      top = rect.top + window.scrollY - tooltip.offsetHeight - 6;
+      tooltip.style.top = `${Math.max(10, top)}px`;
+    }
+  }
+
+  function hideUniversalTooltip(force = false) {
+    if (universalTooltipElement) {
+      universalTooltipElement.style.display = "none";
+      universalTooltipElement.dataset.sourceId = "";
+    }
+    if (universalTooltipMark) {
+      universalTooltipMark.classList.remove("custom-universal-active");
+      universalTooltipMark = null;
+    }
+  }
+
+  function toggleUniversalTooltip(mark) {
+    const isOpen =
+      universalTooltipMark === mark &&
+      universalTooltipElement &&
+      universalTooltipElement.style.display === "block";
+
+    if (isOpen) {
+      hideUniversalTooltip(true);
+      return;
+    }
+
+    const badge = mark.querySelector(".custom-universal-badge");
+    showUniversalTooltip(mark, badge || mark, mark.dataset.universalSource);
+  }
+
+  function showToast(message) {
+    if (!document.body) return;
+
+    if (!toastElement) {
+      toastElement = document.createElement("div");
+      toastElement.id = "custom-highlight-toast";
+      document.body.appendChild(toastElement);
+    }
+
+    toastElement.textContent = message;
+    // Riavvia la transizione anche se il toast è già visibile.
+    toastElement.classList.remove("visible");
+    void toastElement.offsetWidth;
+    toastElement.classList.add("visible");
+
+    if (toastTimeout) clearTimeout(toastTimeout);
+    toastTimeout = setTimeout(() => {
+      toastElement.classList.remove("visible");
+    }, 2800);
+  }
+
+  function copyTextToClipboard(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      return navigator.clipboard.writeText(text);
+    }
+
+    // Fallback per contesti in cui l'API Clipboard non è disponibile.
+    return new Promise((resolve, reject) => {
+      const textarea = document.createElement("textarea");
+      textarea.value = text;
+      textarea.setAttribute("readonly", "");
+      textarea.style.position = "fixed";
+      textarea.style.opacity = "0";
+      document.body.appendChild(textarea);
+      textarea.select();
+      try {
+        if (document.execCommand("copy")) {
+          resolve();
+        } else {
+          reject(new Error("Copia rifiutata dal browser"));
+        }
+      } catch (error) {
+        reject(error);
+      } finally {
+        textarea.remove();
+      }
+    });
   }
 
   function showColorMenu(range) {
@@ -201,6 +415,35 @@
 
       stylesRow.appendChild(button);
     });
+
+    const copyButton = document.createElement("button");
+    copyButton.type = "button";
+    copyButton.className = "highlighter-style-btn highlighter-style-copy";
+    copyButton.title = "Copia il testo selezionato";
+    copyButton.setAttribute("aria-label", "Copia il testo selezionato");
+    copyButton.innerHTML =
+      '<span class="highlighter-style-preview">📋</span><span>Copia</span>';
+
+    copyButton.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (!capturedText) return;
+
+      copyTextToClipboard(capturedText)
+        .then(() => {
+          copyButton.innerHTML =
+            '<span class="highlighter-style-preview">✅</span><span>Copiato!</span>';
+          setTimeout(() => {
+            // Solo se nel frattempo non è comparso un altro menu.
+            if (copyButton.isConnected) removeMenu();
+          }, 900);
+        })
+        .catch(() => {
+          copyButton.innerHTML =
+            '<span class="highlighter-style-preview">⚠️</span><span>Errore</span>';
+        });
+    });
+
+    stylesRow.appendChild(copyButton);
 
     const colorsRow = document.createElement("div");
     colorsRow.className = "highlighter-menu-row";
@@ -246,6 +489,9 @@
     const textToCopy = mark.innerText || mark.textContent;
     const currentComment = mark.dataset.comment || "";
     const currentDecoration = mark.dataset.decoration || "none";
+    const hasDefinition = currentComment.trim() !== "";
+    const isUniversal =
+      mark.dataset.universal === "true" && hasDefinition;
 
     actionMenuElement = document.createElement("div");
     actionMenuElement.id = "custom-highlight-action-menu";
@@ -257,10 +503,16 @@
     copyBtn.innerHTML = "📋 Copia";
     copyBtn.addEventListener("click", (e) => {
       e.stopPropagation();
-      navigator.clipboard.writeText(textToCopy).then(() => {
-        copyBtn.innerHTML = "✅ Copiato!";
-        setTimeout(() => removeActionMenu(), 1000);
-      });
+      copyTextToClipboard(textToCopy)
+        .then(() => {
+          copyBtn.innerHTML = "✅ Copiato!";
+          setTimeout(() => {
+            if (copyBtn.isConnected) removeActionMenu();
+          }, 1000);
+        })
+        .catch(() => {
+          copyBtn.innerHTML = "⚠️ Errore";
+        });
     });
 
     const noteBtn = document.createElement("button");
@@ -270,6 +522,48 @@
       e.stopPropagation();
       removeActionMenu();
       openNoteModal(mark, highlightId, currentComment);
+    });
+
+    const universalBtn = document.createElement("button");
+    universalBtn.className = `highlighter-action-btn${
+      isUniversal ? " active" : ""
+    }`;
+    universalBtn.innerHTML = isUniversal ? "🚫 Rimuovi" : "🌐 Universale";
+    universalBtn.title = isUniversal
+      ? "Rimuovi la definizione universale da questa pagina"
+      : "Mostra questa nota su tutte le occorrenze del testo nella pagina";
+    universalBtn.setAttribute("aria-pressed", String(isUniversal));
+
+    universalBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+
+      if (isUniversal) {
+        removeActionMenu();
+        setHighlightUniversal(highlightId, false, "", () => {
+          mark.dataset.universal = "false";
+          resyncUniversalMarks();
+          showToast("Definizione universale rimossa.");
+        });
+        return;
+      }
+
+      if (!hasDefinition) {
+        removeActionMenu();
+        openNoteModal(mark, highlightId, currentComment, {
+          universalMode: true,
+          onSave: (newComment) => {
+            if (!newComment || newComment.trim() === "") {
+              showToast("Serve una nota per rendere universale il termine.");
+              return;
+            }
+            enableUniversalForMark(mark, highlightId, textToCopy, newComment);
+          },
+        });
+        return;
+      }
+
+      removeActionMenu();
+      enableUniversalForMark(mark, highlightId, textToCopy, currentComment);
     });
 
     const styleButtons = [
@@ -310,6 +604,7 @@
 
     actionMenuElement.appendChild(copyBtn);
     actionMenuElement.appendChild(noteBtn);
+    actionMenuElement.appendChild(universalBtn);
     styleButtons.forEach((button) => actionMenuElement.appendChild(button));
     actionMenuElement.appendChild(deleteBtn);
 
@@ -518,9 +813,10 @@
     });
   }
 
-  function openNoteModal(mark, highlightId, existingComment) {
+  function openNoteModal(mark, highlightId, existingComment, options = {}) {
     closeNoteModal();
 
+    const universalMode = Boolean(options.universalMode);
     const overlay = document.createElement("div");
     overlay.id = "custom-note-overlay";
 
@@ -528,11 +824,19 @@
     modal.id = "custom-note-modal";
 
     modal.innerHTML = `
-      <h4>💬 Nota sull'evidenziazione</h4>
-      <textarea id="custom-note-text" placeholder="Scrivi o incolla qui un commento..."></textarea>
+      <h4>${
+        universalMode ? "🌐 Definisci il termine" : "💬 Nota sull'evidenziazione"
+      }</h4>
+      <textarea id="custom-note-text" placeholder="${
+        universalMode
+          ? "Scrivi la definizione che apparirà su tutte le occorrenze..."
+          : "Scrivi o incolla qui un commento..."
+      }"></textarea>
       <div class="note-modal-actions">
         <button class="note-modal-btn cancel" id="custom-note-cancel">Annulla</button>
-        <button class="note-modal-btn save" id="custom-note-save">Salva Nota</button>
+        <button class="note-modal-btn save" id="custom-note-save">${
+          universalMode ? "Salva Definizione" : "Salva Nota"
+        }</button>
       </div>
     `;
 
@@ -555,8 +859,6 @@
         const newComment =
           textarea.value.trim() === "" ? "" : textarea.value;
         mark.dataset.comment = newComment;
-        updateHighlightComment(highlightId, newComment);
-        closeNoteModal();
 
         const noteBody = document.querySelector(
           `.custom-floating-note[data-note-id="${highlightId}"] .floating-note-body`,
@@ -568,6 +870,15 @@
             closeFloatingNoteById(highlightId);
           }
         }
+
+        // La modale si chiude solo a salvataggio avvenuto: così un'azione
+        // immediata (es. "Rendi universale") non legge una nota vecchia.
+        updateHighlightComment(highlightId, newComment, () => {
+          closeNoteModal();
+          if (typeof options.onSave === "function") {
+            options.onSave(newComment);
+          }
+        });
       });
 
     document
@@ -604,6 +915,8 @@
     mark.dataset.background = isTransparent ? "false" : "true";
     mark.dataset.decoration = item.decoration || "none";
     mark.dataset.comment = item.comment || "";
+    mark.dataset.universal =
+      item.universal && hasUsableComment(item.comment) ? "true" : "false";
   }
 
   function getMarkForNode(node) {
@@ -718,12 +1031,20 @@
   function deleteHighlight(markElement, highlightId) {
     if (!markElement) return;
 
+    universalRules.delete(highlightId);
+    updateUniversalObserver();
+
     const parent = markElement.parentNode;
     while (markElement.firstChild) {
       parent.insertBefore(markElement.firstChild, markElement);
     }
     parent.removeChild(markElement);
     parent.normalize();
+
+    // Ricalcola dopo aver rimosso il mark: le definizioni ancora attive
+    // possono ora coprire anche il testo che era sotto questa evidenziazione.
+    resyncUniversalMarks();
+    hideUniversalTooltip(true);
 
     chrome.storage.local.get(["web_highlights_db"], (result) => {
       let list = result.web_highlights_db || [];
@@ -732,14 +1053,64 @@
     });
   }
 
-  function updateHighlightComment(highlightId, commentText) {
+  function updateHighlightComment(highlightId, commentText, callback) {
     chrome.storage.local.get(["web_highlights_db"], (result) => {
-      let list = result.web_highlights_db || [];
+      const list = result.web_highlights_db || [];
       const target = list.find((item) => item.id === highlightId);
-      if (target) {
-        target.comment = commentText;
-        chrome.storage.local.set({ web_highlights_db: list });
+      if (!target) {
+        if (typeof callback === "function") callback(null);
+        return;
       }
+
+      target.comment = commentText;
+      const wasUniversal = Boolean(target.universal);
+
+      // Una definizione senza testo non ha senso: disattiva la modalità
+      // universale invece di lasciare in pagina bolle senza contenuto.
+      if (wasUniversal && !hasUsableComment(commentText)) {
+        delete target.universal;
+      }
+
+      chrome.storage.local.set({ web_highlights_db: list }, () => {
+        if (wasUniversal) {
+          if (!hasUsableComment(commentText)) {
+            universalRules.delete(highlightId);
+            updateUniversalObserver();
+            resyncUniversalMarks();
+            hideUniversalTooltip(true);
+
+            const sourceMark = document.querySelector(
+              `[data-highlight-id="${CSS.escape(highlightId)}"]`,
+            );
+            if (sourceMark) sourceMark.dataset.universal = "false";
+            showToast("Nota vuota: definizione universale disattivata.");
+          } else {
+            let rule = universalRules.get(highlightId);
+            if (rule) {
+              rule.comment = commentText;
+            } else {
+              rule = {
+                id: highlightId,
+                text: normalizeSpace(target.text),
+                comment: commentText,
+              };
+              universalRules.set(highlightId, rule);
+              updateUniversalObserver();
+              resyncUniversalMarks();
+            }
+
+            const sourceMark = document.querySelector(
+              `[data-highlight-id="${CSS.escape(highlightId)}"]`,
+            );
+            if (sourceMark) sourceMark.dataset.universal = "true";
+
+            updateUniversalMarksDefinition(highlightId, commentText);
+            hideUniversalTooltip(true);
+          }
+        }
+
+        if (typeof callback === "function") callback(target);
+      });
     });
   }
 
@@ -797,23 +1168,41 @@
         (item) => item.url && normalizeUrl(item.url) === currentUrl,
       );
 
+      updateUniversalRules(pageHighlights);
+
       // Considera solo le evidenziazioni non ancora presenti nel DOM.
       const pending = pageHighlights.filter(
         (item) => !document.querySelector(`[data-highlight-id="${item.id}"]`),
       );
+      const universalItems = Array.from(universalRules.values());
+      const universalMarksPresent = Boolean(
+        document.querySelector("mark.custom-universal-highlight"),
+      );
+      const needsUniversalSync =
+        universalSyncNeeded ||
+        (universalItems.length > 0 && !universalMarksPresent);
 
-      if (pending.length === 0) {
-        finish();
-        return;
+      // Le occorrenze universali sono derivate: quando le regole cambiano
+      // vanno rimosse prima di ricostruire l'indice, così non restano
+      // doppioni o definizioni di evidenziazioni nel frattempo eliminate.
+      if (needsUniversalSync) {
+        removeUniversalMarks();
       }
 
-      const index = buildTextIndex();
-      if (index.search.length === 0) {
-        finish();
-        return;
+      if (pending.length > 0) {
+        const index = buildTextIndex();
+        if (index.search.length > 0) {
+          applyPendingHighlights(index, pending);
+        }
       }
 
-      applyPendingHighlights(index, pending);
+      if (needsUniversalSync) {
+        if (universalItems.length > 0) {
+          applyUniversalItems(universalItems);
+        }
+        universalSyncNeeded = false;
+      }
+
       finish();
     });
   }
@@ -822,6 +1211,8 @@
     "#custom-highlighter-menu",
     "#custom-highlight-action-menu",
     "#custom-highlight-tooltip",
+    "#custom-universal-tooltip",
+    "#custom-highlight-toast",
     "#custom-note-overlay",
     "#custom-note-modal",
     ".custom-floating-note",
@@ -1143,34 +1534,97 @@
     };
   }
 
-  function findMatches(index, needle) {
+  function isWordChar(char) {
+    return Boolean(char) && UNIVERSAL_WORD_CHAR_RE.test(char);
+  }
+
+  // Verifica che un match non sia parte di una parola più grande:
+  // "PSC" trova "PSC." ma non "PSCX" o "XPSC".
+  function hasWordBoundaries(text, start, length, needle) {
+    const first = needle[0];
+    const last = needle[needle.length - 1];
+    if (!first || !last) return false;
+
+    if (isWordChar(first)) {
+      const before = start > 0 ? text[start - 1] : "";
+      if (isWordChar(before)) return false;
+    }
+
+    if (isWordChar(last)) {
+      const after = text[start + length] || "";
+      if (isWordChar(after)) return false;
+    }
+
+    return true;
+  }
+
+  function toLowerIfStable(value) {
+    const lower = value.toLowerCase();
+    return lower.length === value.length ? lower : null;
+  }
+
+  // Copia lowercase calcolata solo quando serve una ricerca case-insensitive.
+  function getIndexLower(index) {
+    if (index.lowerCase === undefined) {
+      index.lowerCase = {
+        search: toLowerIfStable(index.search),
+        compact: toLowerIfStable(index.compact),
+      };
+    }
+    return index.lowerCase;
+  }
+
+  function findMatches(index, needle, options = {}) {
     if (!needle) return [];
+
+    const ignoreCase = Boolean(options.ignoreCase);
+    const wordBoundaries = Boolean(options.wordBoundaries);
+
+    let search = index.search;
+    let compact = index.compact;
+    let searchNeedle = needle;
+
+    if (ignoreCase) {
+      const lower = getIndexLower(index);
+      // Se il lowercase cambierebbe la lunghezza (caso raro in alcune
+      // lingue) ripiega sulla ricerca esatta per non sfalsare le posizioni.
+      if (lower.search !== null && lower.compact !== null) {
+        search = lower.search;
+        compact = lower.compact;
+        searchNeedle = needle.toLowerCase();
+      }
+    }
 
     const matches = [];
     let from = 0;
     while (true) {
-      const at = index.search.indexOf(needle, from);
+      const at = search.indexOf(searchNeedle, from);
       if (at === -1) break;
       matches.push({ start: at, length: needle.length });
-      from = at + Math.max(1, needle.length);
+      from = at + Math.max(1, searchNeedle.length);
     }
-    if (matches.length > 0 || !needle.includes(" ")) return matches;
 
-    const compactNeedle = needle.replace(/ /g, "");
-    if (!compactNeedle) return [];
-
-    let compactFrom = 0;
-    while (true) {
-      const at = index.compact.indexOf(compactNeedle, compactFrom);
-      if (at === -1) break;
-      const start = index.compactMap[at];
-      const end = index.compactMap[at + compactNeedle.length - 1];
-      if (start !== undefined && end !== undefined) {
-        matches.push({ start, length: end - start + 1 });
+    if (matches.length === 0 && searchNeedle.includes(" ")) {
+      const compactNeedle = searchNeedle.replace(/ /g, "");
+      if (compactNeedle) {
+        let compactFrom = 0;
+        while (true) {
+          const at = compact.indexOf(compactNeedle, compactFrom);
+          if (at === -1) break;
+          const start = index.compactMap[at];
+          const end = index.compactMap[at + compactNeedle.length - 1];
+          if (start !== undefined && end !== undefined) {
+            matches.push({ start, length: end - start + 1 });
+          }
+          compactFrom = at + Math.max(1, compactNeedle.length);
+        }
       }
-      compactFrom = at + Math.max(1, compactNeedle.length);
     }
-    return matches;
+
+    if (!wordBoundaries) return matches;
+    return matches.filter((match) =>
+      hasWordBoundaries(index.search, match.start, match.length, needle),
+    );
   }
 
   // Converte una posizione della stringa normalizzata in nodo di testo +
@@ -1215,6 +1669,18 @@
     return Boolean(element && element.closest("mark.custom-web-highlight"));
   }
 
+  function positionInsideUniversalMark(at) {
+    const element =
+      at.node.nodeType === Node.ELEMENT_NODE ? at.node : at.node.parentElement;
+    return Boolean(
+      element && element.closest("mark.custom-universal-highlight"),
+    );
+  }
+
+  function positionInsideAnyMark(at) {
+    return positionInsideMark(at) || positionInsideUniversalMark(at);
+  }
+
   function rangeFromPositions(index, start, length) {
     const startAt = resolveIndexPosition(index, start);
     const endAt = resolveIndexPosition(index, start + length - 1);
@@ -1238,6 +1704,404 @@
       mark.appendChild(fragment);
       range.insertNode(mark);
     }
+  }
+
+  function hasUsableComment(comment) {
+    return typeof comment === "string" && comment.trim() !== "";
+  }
+
+  function createUniversalMark(item) {
+    const mark = document.createElement("mark");
+    mark.className = "custom-universal-highlight";
+    mark.dataset.universalSource = item.id;
+    mark.dataset.universalTerm = normalizeSpace(item.text);
+    mark.dataset.definition = item.comment || "";
+    mark.style.backgroundColor = UNIVERSAL_COLOR;
+    return mark;
+  }
+
+  function attachUniversalBadge(mark) {
+    const badge = document.createElement("span");
+    badge.className = "custom-universal-badge";
+    badge.setAttribute("role", "button");
+    badge.setAttribute("aria-label", "Mostra la definizione");
+    badge.tabIndex = 0;
+    mark.appendChild(badge);
+  }
+
+  function updateUniversalMarksDefinition(highlightId, definition) {
+    const marks = document.querySelectorAll(
+      `mark.custom-universal-highlight[data-universal-source="${CSS.escape(
+        highlightId,
+      )}"]`,
+    );
+    marks.forEach((mark) => {
+      mark.dataset.definition = definition;
+    });
+  }
+
+  function removeUniversalMarks() {
+    const marks = document.querySelectorAll("mark.custom-universal-highlight");
+    if (marks.length === 0) return;
+
+    hideUniversalTooltip(true);
+
+    withUniversalObserverPaused(() => {
+      const parents = new Set();
+
+      marks.forEach((mark) => {
+        const parent = mark.parentNode;
+        if (!parent) return;
+
+        mark
+          .querySelectorAll(".custom-universal-badge")
+          .forEach((badge) => badge.remove());
+
+        while (mark.firstChild) {
+          parent.insertBefore(mark.firstChild, mark);
+        }
+        parent.removeChild(mark);
+        parents.add(parent);
+      });
+
+      parents.forEach((parent) => parent.normalize());
+    });
+  }
+
+  function collectUniversalPlan(index, items, claimed) {
+    const plan = [];
+
+    // I termini più lunghi hanno la precedenza in caso di sovrapposizione.
+    const ordered = [...items].sort(
+      (a, b) => normalizeSpace(b.text).length - normalizeSpace(a.text).length,
+    );
+
+    ordered.forEach((item) => {
+      const needle = normalizeSpace(item.text);
+      if (!needle || !hasUsableComment(item.comment)) return;
+
+      const matches = findMatches(index, needle, {
+        ignoreCase: true,
+        wordBoundaries: true,
+      });
+
+      let accepted = 0;
+      for (const match of matches) {
+        if (accepted >= UNIVERSAL_MAX_OCCURRENCES) break;
+
+        const startAt = resolveIndexPosition(index, match.start);
+        const endAt = resolveIndexPosition(
+          index,
+          match.start + match.length - 1,
+        );
+        if (!startAt || !endAt) continue;
+        if (positionInsideAnyMark(startAt) || positionInsideAnyMark(endAt)) {
+          continue;
+        }
+        if (rangeOverlapsClaimed(claimed, match.start, match.length)) {
+          continue;
+        }
+
+        claimRange(claimed, match.start, match.length);
+        plan.push({
+          item,
+          start: match.start,
+          length: match.length,
+          universal: true,
+        });
+        accepted++;
+      }
+    });
+
+    return plan;
+  }
+
+  function applyUniversalPlan(index, plan) {
+    if (plan.length === 0) return 0;
+
+    plan.sort((a, b) => b.start - a.start);
+    let applied = 0;
+
+    plan.forEach(({ item, start, length }) => {
+      const range = rangeFromPositions(index, start, length);
+      if (!range) return;
+
+      const mark = createUniversalMark(item);
+      try {
+        applyRange(range, mark);
+        attachUniversalBadge(mark);
+        applied++;
+      } catch (error) {
+        console.warn(
+          "[Evidenziatore] Definizione universale non applicata:",
+          error,
+        );
+      }
+    });
+
+    return applied;
+  }
+
+  function applyUniversalItems(items) {
+    const validItems = items.filter(
+      (item) =>
+        item && normalizeSpace(item.text) && hasUsableComment(item.comment),
+    );
+    if (validItems.length === 0) return 0;
+
+    let applied = 0;
+
+    withUniversalObserverPaused(() => {
+      const index = buildTextIndex();
+      if (index.search.length === 0) return;
+
+      const claimed = new Set();
+      const plan = collectUniversalPlan(index, validItems, claimed);
+      applied = applyUniversalPlan(index, plan);
+    });
+
+    universalLastRefresh = Date.now();
+    universalSyncNeeded = false;
+    return applied;
+  }
+
+  // Ricalcola tutte le occorrenze quando l'insieme delle definizioni cambia:
+  // è l'unico modo per far rispettare la priorità ai termini più lunghi
+  // anche tra definizioni che si sovrappongono.
+  function resyncUniversalMarks() {
+    removeUniversalMarks();
+
+    const items = Array.from(universalRules.values());
+    if (items.length === 0) {
+      universalSyncNeeded = false;
+      return 0;
+    }
+
+    return applyUniversalItems(items);
+  }
+
+  function setHighlightUniversal(highlightId, isUniversal, comment, callback) {
+    chrome.storage.local.get(["web_highlights_db"], (result) => {
+      const list = result.web_highlights_db || [];
+      const target = list.find((item) => item.id === highlightId);
+      if (!target) {
+        if (typeof callback === "function") callback(false);
+        return;
+      }
+
+      // La definizione conosciuta viene salvata insieme al flag: così non
+      // dipendiamo da una scrittura precedente ancora in corso.
+      if (typeof comment === "string") {
+        target.comment = comment;
+      }
+
+      if (isUniversal && hasUsableComment(target.comment)) {
+        target.universal = true;
+      } else {
+        delete target.universal;
+      }
+
+      chrome.storage.local.set({ web_highlights_db: list }, () => {
+        if (isUniversal && hasUsableComment(target.comment)) {
+          universalRules.set(highlightId, {
+            id: highlightId,
+            text: normalizeSpace(target.text),
+            comment: target.comment,
+          });
+        } else {
+          universalRules.delete(highlightId);
+        }
+
+        updateUniversalObserver();
+        if (typeof callback === "function") callback(true);
+      });
+    });
+  }
+
+  function enableUniversalForMark(mark, highlightId, text, comment) {
+    const term = normalizeSpace(text);
+    if (!term || !hasUsableComment(comment)) {
+      showToast("Serve una nota per rendere universale il termine.");
+      return;
+    }
+
+    setHighlightUniversal(highlightId, true, comment, () => {
+      const rule = universalRules.get(highlightId) || {
+        id: highlightId,
+        text: term,
+        comment,
+      };
+      universalRules.set(highlightId, rule);
+      updateUniversalObserver();
+
+      mark.dataset.universal = "true";
+
+      resyncUniversalMarks();
+
+      const applied = document.querySelectorAll(
+        `mark.custom-universal-highlight[data-universal-source="${CSS.escape(
+          highlightId,
+        )}"]`,
+      ).length;
+
+      if (applied === 0) {
+        showToast("Nessun'altra occorrenza trovata nella pagina.");
+      } else {
+        showToast(`${applied} occorrenze collegate alla definizione.`);
+      }
+    });
+  }
+
+  function universalTextContainsAnyTerm(value) {
+    if (!value) return false;
+    const normalized = normalizeSpace(value).toLowerCase();
+    if (!normalized) return false;
+
+    for (const rule of universalRules.values()) {
+      const term = normalizeSpace(rule.text).toLowerCase();
+      if (term && normalized.includes(term)) return true;
+    }
+    return false;
+  }
+
+  function isInsideUniversalMark(node) {
+    if (!node) return false;
+    const element =
+      node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
+    return Boolean(
+      element && element.closest("mark.custom-universal-highlight"),
+    );
+  }
+
+  function isExtensionUiNode(node) {
+    if (!node) return false;
+    const element =
+      node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
+    return Boolean(element && element.closest(UI_SELECTOR));
+  }
+
+  function classifyUniversalMutations(records) {
+    let mode = null;
+
+    for (const record of records) {
+      if (isExtensionUiNode(record.target)) continue;
+
+      if (record.type === "characterData") {
+        if (isInsideUniversalMark(record.target)) return "full";
+        if (universalTextContainsAnyTerm(record.target.nodeValue)) {
+          mode = mode || "incremental";
+        }
+        continue;
+      }
+
+      if (isInsideUniversalMark(record.target)) return "full";
+
+      for (const node of record.addedNodes) {
+        if (isExtensionUiNode(node)) continue;
+        if (isInsideUniversalMark(node)) return "full";
+
+        const value =
+          node.nodeType === Node.TEXT_NODE ? node.nodeValue : node.textContent;
+        if (value && universalTextContainsAnyTerm(value)) {
+          mode = mode || "incremental";
+        }
+      }
+    }
+
+    return mode;
+  }
+
+  function scheduleUniversalRefresh(mode) {
+    if (mode === "full") {
+      universalRefreshMode = "full";
+    } else if (!universalRefreshMode) {
+      universalRefreshMode = "incremental";
+    }
+
+    if (universalRefreshTimer !== null) return;
+
+    const elapsed = Date.now() - universalLastRefresh;
+    const delay = Math.max(
+      UNIVERSAL_REFRESH_DEBOUNCE_MS,
+      UNIVERSAL_REFRESH_MIN_INTERVAL_MS - elapsed,
+    );
+
+    universalRefreshTimer = window.setTimeout(() => {
+      universalRefreshTimer = null;
+      const runMode = universalRefreshMode;
+      universalRefreshMode = null;
+
+      if (!universalRules.size || document.hidden) return;
+
+      if (runMode === "full") {
+        removeUniversalMarks();
+      }
+      applyUniversalItems(Array.from(universalRules.values()));
+    }, delay);
+  }
+
+  function refreshUniversalObserver() {
+    if (!universalObserver && universalRules.size > 0 && document.body) {
+      universalObserver = new MutationObserver((records) => {
+        if (universalObserverPauseDepth > 0) return;
+        const mode = classifyUniversalMutations(records);
+        if (mode) scheduleUniversalRefresh(mode);
+      });
+      universalObserver.observe(document.body, UNIVERSAL_OBSERVER_OPTIONS);
+    }
+
+    if (universalRules.size === 0 && universalObserver) {
+      universalObserver.disconnect();
+      universalObserver = null;
+      if (universalRefreshTimer !== null) {
+        clearTimeout(universalRefreshTimer);
+        universalRefreshTimer = null;
+      }
+      universalRefreshMode = null;
+    }
+  }
+
+  function updateUniversalObserver() {
+    refreshUniversalObserver();
+  }
+
+  function withUniversalObserverPaused(fn) {
+    const observer = universalObserver;
+    if (!observer) return fn();
+
+    universalObserverPauseDepth++;
+    if (universalObserverPauseDepth === 1) observer.disconnect();
+
+    try {
+      return fn();
+    } finally {
+      universalObserverPauseDepth--;
+      if (universalObserverPauseDepth === 0 && universalObserver) {
+        universalObserver.takeRecords();
+        universalObserver.observe(document.body, UNIVERSAL_OBSERVER_OPTIONS);
+      }
+    }
+  }
+
+  function updateUniversalRules(pageHighlights) {
+    const rules = new Map();
+
+    pageHighlights.forEach((item) => {
+      if (!item.universal) return;
+      if (!hasUsableComment(item.comment)) return;
+
+      const text = normalizeSpace(item.text);
+      if (!text) return;
+
+      rules.set(item.id, {
+        id: item.id,
+        text,
+        comment: item.comment,
+      });
+    });
+
+    universalRules = rules;
+    updateUniversalObserver();
   }
 
   // Scorrimento fino all'evidenziazione con re-scansione dinamica del DOM
@@ -1390,6 +2254,7 @@
         color: item.color,
         decoration: item.decoration || "none",
         comment: item.comment || "",
+        universal: Boolean(item.universal),
       });
 
       try {
@@ -1412,6 +2277,9 @@
 
   chrome.runtime.onMessage.addListener((request) => {
     if (request.action === "RELOAD_HIGHLIGHTS") {
+      // I dati possono essere cambiati dal popup (eliminazione o import):
+      // le definizioni universali vanno riallineate alle regole correnti.
+      universalSyncNeeded = true;
       scheduleRestore();
     }
   });

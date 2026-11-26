@@ -158,8 +158,16 @@ document.addEventListener("DOMContentLoaded", () => {
             ? " strikethrough"
             : "";
 
+      const isUniversal = Boolean(
+        item.universal && item.comment && item.comment.trim(),
+      );
+
       const textHtml = item.text
-        ? `<div class="result-text${decorationClass}" title="${escapedText}">"${escapedText}"</div>`
+        ? `<div class="result-text${decorationClass}" title="${escapedText}">${
+            isUniversal
+              ? '<span class="result-universal" title="Definizione universale">🌐</span>'
+              : ""
+          }"${escapedText}"</div>`
         : "";
 
       const commentHtml = item.comment
