@@ -54,6 +54,8 @@ La definizione è salvata insieme all'evidenziazione originale. Se elimini l'evi
 
 Le evidenziazioni e le note sono salvate localmente tramite `chrome.storage.local`. Non vengono inviati dati a server esterni. Usa **Esporta File** nel popup per creare un backup JSON e **Carica File** per importarlo su un altro profilo o browser.
 
+Nel repository è incluso il file `evidenziate_backup_2026-11-26.json`, importabile dal popup con **Carica File**.
+
 ## Struttura
 
 - `manifest.json` — configurazione Manifest V3.
